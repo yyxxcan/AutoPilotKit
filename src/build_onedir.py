@@ -23,14 +23,14 @@ def run(cmd_args):
 def main():
     os.chdir(str(SCRIPT_DIR))
 
-    # 清理旧构建产物
-    for d in [DIST_DIR, BUILD_DIR, STAGING_DIR.parent]:
-        if d.exists():
-            try:
-                shutil.rmtree(d)
-                print(f"[信息] 清理: {d}")
-            except PermissionError as e:
-                print(f"[警告] 无法清理 {d}: {e}，跳过")
+    # 清理旧构建产物（跳过，保留旧 exe / 安装包）
+    # for d in [DIST_DIR, BUILD_DIR, STAGING_DIR.parent]:
+    #     if d.exists():
+    #         try:
+    #             shutil.rmtree(d)
+    #             print(f"[信息] 清理: {d}")
+    #         except PermissionError as e:
+    #             print(f"[警告] 无法清理 {d}: {e}，跳过")
 
     # ==== 第一步：PyInstaller --onefile 打包 ====
     print("\n========== 第一步：PyInstaller --onefile ==========")
@@ -46,6 +46,7 @@ def main():
          "--distpath", str(DIST_DIR),
          "--workpath", str(BUILD_DIR),
          "--collect-all", "pystray",
+         "--collect-all", "pywin32",
          "--hidden-import", "numpy",
          "--hidden-import", "psutil",
          "--hidden-import", "pyautogui",
@@ -56,8 +57,19 @@ def main():
          "--hidden-import", "PIL._tkinter_finder",
          "--hidden-import", "PIL.Image",
          "--hidden-import", "PIL.ImageDraw",
+         "--hidden-import", "PIL.ImageOps",
          "--hidden-import", "websocket",
          "--hidden-import", "requests",
+         "--hidden-import", "pythoncom",
+         "--hidden-import", "pywintypes",
+         "--hidden-import", "win32com",
+         "--hidden-import", "win32com.client",
+         "--hidden-import", "comtypes",
+         "--hidden-import", "win32con",
+         "--hidden-import", "win32gui",
+         "--hidden-import", "win32ui",
+         "--hidden-import", "pydirectinput",
+         "--hidden-import", "wmi",
          "main.py"])
 
     exe_path = DIST_DIR / f"{EXE_NAME}.exe"

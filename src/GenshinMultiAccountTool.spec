@@ -3,8 +3,10 @@ from PyInstaller.utils.hooks import collect_all
 
 datas = [('BetterGI-UID识别脚本', 'BetterGI-UID识别脚本'), ('BetterGI-主界面检测脚本', 'BetterGI-主界面检测脚本'), ('logo.png', '.'), ('icon.ico', '.')]
 binaries = []
-hiddenimports = ['numpy', 'psutil', 'pyautogui', 'pygetwindow', 'pytesseract', 'uiautomation', 'PIL._imaging', 'PIL._tkinter_finder', 'PIL.Image', 'PIL.ImageDraw', 'websocket', 'requests']
+hiddenimports = ['numpy', 'psutil', 'pyautogui', 'pygetwindow', 'pytesseract', 'uiautomation', 'PIL._imaging', 'PIL._tkinter_finder', 'PIL.Image', 'PIL.ImageDraw', 'PIL.ImageOps', 'websocket', 'requests', 'pythoncom', 'pywintypes', 'win32com', 'win32com.client', 'comtypes', 'win32con', 'win32gui', 'win32ui', 'pydirectinput', 'wmi']
 tmp_ret = collect_all('pystray')
+datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+tmp_ret = collect_all('pywin32')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 
 

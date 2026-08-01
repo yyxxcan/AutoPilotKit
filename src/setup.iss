@@ -1,15 +1,14 @@
-; GenshinMultiAccountTool - Inno Setup 安装脚本
-; 使用前请先执行 build_onedir.py 生成 dist_onedir 目录
-; 安装包结构: exe + tesseract-ocr + 配置文件（其他全部嵌入 exe）
-
+﻿; GenshinMultiAccountTool - Inno Setup 瀹夎鑴氭湰
+; 浣跨敤鍓嶈鍏堟墽琛?build_onedir.py 鐢熸垚 dist_onedir 鐩綍
+; 瀹夎鍖呯粨鏋? exe + tesseract-ocr + 閰嶇疆鏂囦欢锛堝叾浠栧叏閮ㄥ祵鍏?exe锛?
 #define MyAppName "GenshinMultiAccountTool"
-#define MyAppVersion "1.1.1"
+#define MyAppVersion "1.1.8"
 #define MyAppPublisher "GenshinAutoTool"
 #define MyAppURL ""
 #define MyAppExeName "GenshinMultiAccountTool.exe"
 
 [Setup]
-; 签名信息
+; 绛惧悕淇℃伅
 AppId={{A1B2C3D4-E5F6-7890-ABCD-EF1234567890}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
@@ -18,12 +17,12 @@ AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}
 AppUpdatesURL={#MyAppURL}
 
-; 安装路径（支持自定义）
+; 瀹夎璺緞锛堟敮鎸佽嚜瀹氫箟锛?
 DefaultDirName={autopf}\{#MyAppName}
 DisableDirPage=no
 DefaultGroupName={#MyAppName}
 
-; 输出
+; 杈撳嚭
 OutputDir=.\dist_installer
 OutputBaseFilename={#MyAppName}_Setup_v{#MyAppVersion}
 SetupIconFile=icon.ico
@@ -31,13 +30,12 @@ Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
 
-; 架构（32/64 位通用）
-ArchitecturesInstallIn64BitMode=x64compatible
+; 鏋舵瀯锛?2/64 浣嶉€氱敤锛?ArchitecturesInstallIn64BitMode=x64compatible
 
-; 要求管理员权限（写入 Program Files 需要）
+; 瑕佹眰绠＄悊鍛樻潈闄愶紙鍐欏叆 Program Files 闇€瑕侊級
 PrivilegesRequired=admin
 
-; 版本信息
+; 鐗堟湰淇℃伅
 VersionInfoVersion={#MyAppVersion}
 VersionInfoCompany={#MyAppPublisher}
 
@@ -48,30 +46,28 @@ Name: "chinesesimp"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: checkedonce
 
 [Files]
-; ==== 主程序（单文件 exe，所有 Python 代码和依赖已嵌入）====
+; ==== 涓荤▼搴忥紙鍗曟枃浠?exe锛屾墍鏈?Python 浠ｇ爜鍜屼緷璧栧凡宓屽叆锛?===
 Source: "dist_onedir\{#MyAppName}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 
-; ==== tesseract-ocr 引擎（体积过大，保留为独立目录）====
+; ==== tesseract-ocr 寮曟搸锛堜綋绉繃澶э紝淇濈暀涓虹嫭绔嬬洰褰曪級====
 Source: "dist_onedir\{#MyAppName}\tesseract-ocr\*"; DestDir: "{app}\tesseract-ocr"; Flags: ignoreversion recursesubdirs createallsubdirs
 
-; ==== 配置文件：仅首次安装时复制（升级不覆盖已有用户数据）====
+; ==== 閰嶇疆鏂囦欢锛氫粎棣栨瀹夎鏃跺鍒讹紙鍗囩骇涓嶈鐩栧凡鏈夌敤鎴锋暟鎹級====
 Source: "dist_onedir\{#MyAppName}\config.json"; DestDir: "{app}"; Flags: ignoreversion onlyifdoesntexist
 Source: "dist_onedir\{#MyAppName}\scheduler_config.json"; DestDir: "{app}"; Flags: ignoreversion onlyifdoesntexist
 
 [Icons]
-; 开始菜单快捷方式
-Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
+; 寮€濮嬭彍鍗曞揩鎹锋柟寮?Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
 
-; 桌面快捷方式（用户可选）
+; 妗岄潰蹇嵎鏂瑰紡锛堢敤鎴峰彲閫夛級
 Name: "{commondesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
-; 安装完成后可选启动程序
-Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+; 瀹夎瀹屾垚鍚庡彲閫夊惎鍔ㄧ▼搴?Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 
 [Registry]
-; 写入注册表以便 Windows 设置 → 应用 中显示并正常卸载
+; 鍐欏叆娉ㄥ唽琛ㄤ互渚?Windows 璁剧疆 鈫?搴旂敤 涓樉绀哄苟姝ｅ父鍗歌浇
 Root: HKLM; Subkey: "SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\{#MyAppName}"; \
     ValueType: string; ValueName: "DisplayName"; ValueData: "{#MyAppName}"; Flags: uninsdeletekey
 Root: HKLM; Subkey: "SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\{#MyAppName}"; \
@@ -90,7 +86,7 @@ Root: HKLM; Subkey: "SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Unins
     ValueType: dword; ValueName: "EstimatedSize"; ValueData: "$00007A12"; Flags: uninsdeletekey
 
 [UninstallDelete]
-; 清理程序生成的数据文件（logs 等运行时生成的文件）
+; 娓呯悊绋嬪簭鐢熸垚鐨勬暟鎹枃浠讹紙logs 绛夎繍琛屾椂鐢熸垚鐨勬枃浠讹級
 Type: filesandordirs; Name: "{app}\logs"
 Type: files; Name: "{app}\*.log"
 
@@ -99,3 +95,5 @@ function InitializeSetup: Boolean;
 begin
   Result := True;
 end;
+
+

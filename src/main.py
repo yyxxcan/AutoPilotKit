@@ -15,6 +15,9 @@ from ctypes import wintypes
 from datetime import datetime, timedelta
 from pathlib import Path
 
+# 高DPI感知：必须在任何坐标相关操作之前调用，避免缩放导致点击错位
+ctypes.windll.user32.SetProcessDPIAware()
+
 import psutil
 
 try:
@@ -35,6 +38,9 @@ try:
 except ImportError:
     HAS_UIA = False
 
+# 胡桃更新弹窗标记：被检测并关闭后设为 True，所有任务完成后重新打开胡桃更新
+_hutao_update_pending = False
+
 import numpy as np
 
 import tkinter as tk
@@ -53,9 +59,27 @@ except ImportError:
 SCRIPT_DIR = Path(sys.executable).parent if getattr(sys, 'frozen', False) else Path(__file__).resolve().parent
 # 嵌入了资源的 PyInstaller 打包：资源文件在临时解压目录 sys._MEIPASS 中
 RESOURCE_DIR = Path(sys._MEIPASS) if getattr(sys, 'frozen', False) else SCRIPT_DIR
-CONFIG_PATH = SCRIPT_DIR / "config.json"
-SCHEDULER_CONFIG_PATH = SCRIPT_DIR / "scheduler_config.json"
-CHECKIN_SCHEDULE_PATH = SCRIPT_DIR / "checkin_config.json"
+
+# 可变数据目录（打包后安装目录无写入权限，统一放到 %APPDATA%）
+if getattr(sys, 'frozen', False):
+    _data_base = Path(os.environ.get("APPDATA", "")) / "GenshinMultiAccountTool"
+    _data_base.mkdir(parents=True, exist_ok=True)
+    # 迁移旧安装目录中的数据文件
+    for _fname in ("config.json", "scheduler_config.json", "checkin_config.json"):
+        _old = SCRIPT_DIR / _fname
+        _new = _data_base / _fname
+        if _old.is_file() and not _new.is_file():
+            try:
+                import shutil
+                shutil.copy2(_old, _new)
+            except Exception:
+                pass
+else:
+    _data_base = SCRIPT_DIR
+
+CONFIG_PATH = _data_base / "config.json"
+SCHEDULER_CONFIG_PATH = _data_base / "scheduler_config.json"
+CHECKIN_SCHEDULE_PATH = _data_base / "checkin_config.json"
 TEYVAT_GUIDE_APP_ID_DEFAULT = "27581BTMuli.tauri-genshin_t86f1j5fs8b3t!TEYVATGUIDE"
 
 
@@ -63,7 +87,7 @@ def get_teyvatguide_app_id():
     """读取 TeyvatGuide 的 AppUserModelId，优先取 config 中的配置，否则用内置默认值"""
     cfg = load_config()
     return cfg.get("teyvatguide", {}).get("app_id", "") or TEYVAT_GUIDE_APP_ID_DEFAULT
-LOGS_DIR = SCRIPT_DIR / "logs"
+LOGS_DIR = _data_base / "logs"
 LOGS_DIR.mkdir(exist_ok=True)
 
 # 以下路径不再硬编码，由 discover_xxx 函数从 config.json 的 bettergi.config 动态推导
@@ -250,6 +274,10 @@ def load_config():
         "genshin": {
             "exe": "",
             "process_name": "YuanShen.exe",
+        },
+        "teyvatguide": {
+            "app_id": "",
+            "log_path": "",
         },
         "monitor": {
             "max_wait_seconds": 7200,
@@ -1158,6 +1186,110 @@ def close_window_by_title(title_keyword, log_func=None):
     return closed
 
 
+def _dump_uia_tree_compact(ctrl, log_func, max_depth=3, cur_depth=1):
+    """递归 dump UIA 树，每层缩进 2 空格，仅输出 ControlTypeName + Name + BoundingRectangle"""
+    if cur_depth > max_depth:
+        return
+    prefix = "  " * cur_depth
+    try:
+        ct = ctrl.ControlTypeName
+        name = ctrl.Name or ""
+        r = ctrl.BoundingRectangle
+        log_func(f"{prefix}[{ct}] name='{name}' ({r.left},{r.top}) {r.width()}x{r.height()}")
+    except Exception as e:
+        log_func(f"{prefix}[?] read error: {e}")
+        return
+    try:
+        for child in ctrl.GetChildren():
+            _dump_uia_tree_compact(child, log_func, max_depth, cur_depth + 1)
+    except Exception:
+        pass
+
+
+def _detect_and_dismiss_update_dialog(win_info, log_func):
+    """检测胡桃更新弹窗并通过 UIA 点击「取消」关闭。
+    弹窗显示时 WinUI 3 会暴露完整 UIA 树，按钮有明确的 AutomationId。
+    返回 True 如果检测到更新弹窗并已关闭，否则 False。"""
+    try:
+        hwnd = win_info["hwnd"]
+        window = auto.ControlFromHandle(hwnd)
+    except Exception as e:
+        log_func(f"  [更新检测] ControlFromHandle 异常: {e}")
+        return False
+
+    # 搜索「取消」按钮（AutomationId=CloseButton）或「确认」按钮（AutomationId=PrimaryButton）
+    cancel_btn = None
+    primary_btn = None
+
+    for control, depth in auto.WalkControl(window, maxDepth=12):
+        try:
+            aid = control.AutomationId
+        except Exception:
+            continue
+        if aid == "CloseButton":
+            cancel_btn = control
+        elif aid == "PrimaryButton":
+            primary_btn = control
+        if cancel_btn and primary_btn:
+            break
+
+    if not cancel_btn and not primary_btn:
+        return False
+
+    # 两个按钮同时出现才是更新弹窗（避免误匹配其他对话框的单个按钮）
+    if not cancel_btn or not primary_btn:
+        return False
+
+    global _hutao_update_pending
+    _hutao_update_pending = True
+    log_func("  [更新检测] 检测到更新弹窗（确认+取消按钮）")
+    log_func("  点击「取消」关闭更新弹窗...")
+
+    try:
+        cancel_btn.GetInvokePattern().Invoke()
+    except Exception:
+        try:
+            rect = cancel_btn.BoundingRectangle
+            cx = rect.left + rect.width() // 2
+            cy = rect.top + rect.height() // 2
+            auto.Click(cx, cy)
+        except Exception:
+            log_func("  [更新检测] 无法点击「取消」按钮")
+            _hutao_update_pending = False
+            return False
+
+    time.sleep(1)
+    return True
+
+
+def _click_update_confirm(win_info, log_func):
+    """重启胡桃后检测更新弹窗，点击「确认」开始更新。
+    更新过程中胡桃会自行关闭窗口/进程，无需额外处理。"""
+    try:
+        hwnd = win_info["hwnd"]
+        window = auto.ControlFromHandle(hwnd)
+    except Exception as e:
+        log_func(f"  [自动更新] ControlFromHandle 异常: {e}")
+        return False
+
+    for control, depth in auto.WalkControl(window, maxDepth=12):
+        try:
+            if control.AutomationId == "PrimaryButton":
+                log_func("  检测到更新弹窗，点击「确认」开始更新...")
+                try:
+                    control.GetInvokePattern().Invoke()
+                except Exception:
+                    rect = control.BoundingRectangle
+                    auto.Click(rect.left + rect.width() // 2, rect.top + rect.height() // 2)
+                time.sleep(2)
+                return True
+        except Exception:
+            continue
+
+    log_func("  [自动更新] 未检测到更新弹窗，可能已在任务期间完成更新")
+    return False
+
+
 def click_hutao_start_game(log_func, stop_event):
     """先点左边导航栏「启动游戏」切换到启动页，再点右上角真正启动按钮"""
     if not HAS_UIA:
@@ -1181,8 +1313,9 @@ def click_hutao_start_game(log_func, stop_event):
     import uiautomation as uia
     hwnd_ctrl = uia.ControlFromHandle(win["hwnd"])
 
-    # 先尝试关闭可能残留的确认弹窗
+    # 先尝试关闭可能残留的确认弹窗和更新弹窗
     _dismiss_confirm_popup(win, log_func)
+    _detect_and_dismiss_update_dialog(win, log_func)
 
     # 第一步：找到左边导航栏的「启动游戏」ListItemControl 并点击
     log_func("点击左侧导航「启动游戏」...")
@@ -1307,6 +1440,14 @@ def click_hutao_start_game(log_func, stop_event):
 
     if not btn:
         log_func("[!] 未找到「启动游戏」按钮")
+        # 诊断：dump UIA 树前 3 层，帮助适配新版胡桃 UI
+        log_func("--- UIA 树诊断 (前3层) ---")
+        try:
+            for child in hwnd_ctrl.GetChildren():
+                _dump_uia_tree_compact(child, log_func, max_depth=3, cur_depth=1)
+        except Exception as e:
+            log_func(f"UIA dump 异常: {e}")
+        log_func("--- UIA 树诊断结束 ---")
         return False
 
     r = btn.BoundingRectangle
@@ -1546,12 +1687,64 @@ def verify_and_switch_hutao_account(target_name, log_func, stop_event):
     return False
 
 
+def _click_game_center(stop_event, log_func, win, interval=1.5,
+                       click_timeout_sec=None, click_result=None):
+    """循环点击游戏窗口中心（50%宽, 52%高略偏下），直到 stop_event 被设置或超时
+
+    - 优先使用 pydirectinput（底层 SendInput，DirectX 游戏兼容性好），
+      不可用时回退 pyautogui（底层 mouse_event）
+    - 坐标取 50%/52%：对准开门按钮区域，避免点到标题栏
+    - 若设置 click_timeout_sec 且提供 click_result dict，超时时
+      click_result["timed_out"] = True
+    """
+    try:
+        import pydirectinput as pdi
+    except ImportError:
+        pdi = None
+
+    try:
+        import pyautogui as pag
+    except ImportError:
+        pag = None
+
+    if not pdi and not pag:
+        log_func("[!] pydirectinput 和 pyautogui 均不可用，跳过点击")
+        return
+
+    use_pdi = pdi is not None
+    start_time = time.time()
+
+    while not stop_event.is_set():
+        # 超时检查
+        if click_timeout_sec and (time.time() - start_time) > click_timeout_sec:
+            if click_result is not None:
+                click_result["timed_out"] = True
+            log_func(f"点击超时（{click_timeout_sec}秒未进入游戏）")
+            return
+
+        try:
+            cx = win.left + int(win.width * 0.50)
+            cy = win.top + int(win.height * 0.52)
+            if use_pdi:
+                pdi.click(cx, cy)
+            else:
+                pag.click(cx, cy)
+        except Exception as e:
+            log_func(f"点击异常: cx={cx}, cy={cy}, err={e}")
+        stop_event.wait(interval)
+
+
 def wait_genshin_ready(log_func, stop_event, timeout_sec=300, on_window_appear=None,
-                       loading_button_template=None, on_white_detected=None):
+                       loading_button_template=None, on_white_detected=None,
+                       click_on_first_color=False,
+                       click_timeout_sec=15, on_click_timeout=None):
     """等待原神真正进入游戏：窗口出现 → 大小稳定 → 白屏→画面色彩检测
     
     on_window_appear: 可选回调，窗口出现（白屏瞬间）时触发，适合在此启动 BetterGI 等
-    loading_button_template: 大门加载画面右上角关闭按钮模板，用于区分加载画面与游戏世界"""
+    loading_button_template: 大门加载画面右上角关闭按钮模板，用于区分加载画面与游戏世界
+    click_on_first_color: 第一次彩色相位时循环点击游戏窗口中心，第二次白屏时停止
+    click_timeout_sec: 点击超时秒数（默认15秒），超时后触发 on_click_timeout 回调
+    on_click_timeout: 点击超时回调，适合重启 BetterGI 后重新进入检测"""
     import numpy as np
     from PIL import Image
 
@@ -1691,9 +1884,16 @@ def wait_genshin_ready(log_func, stop_event, timeout_sec=300, on_window_appear=N
     pending_phase = None        # 去抖动暂存
     pending_count = 0
     _white_triggered = False    # on_white_detected 只触发一次
+    _click_thread = None        # 第一次彩色时启动的中心点击线程
+    _click_stop = threading.Event()
+    _click_result = {}           # 点击线程返回状态（timed_out 等）
+    _click_start_time = 0.0      # 点击线程启动时间戳
 
     while time.time() - start_t < timeout_sec:
         if stop_event.is_set():
+            if _click_thread and _click_thread.is_alive():
+                _click_stop.set()
+                _click_thread.join(timeout=2)
             return False
 
         try:
@@ -1761,14 +1961,33 @@ def wait_genshin_ready(log_func, stop_event, timeout_sec=300, on_window_appear=N
                 if pending_phase == "color" and current_phase == "white":
                     white_to_color_count += 1
                     # log_func(f"第{white_to_color_count}次白→画面转换 (色彩度 {color_std:.0f})")
-                elif pending_phase == "white" and not _white_triggered:
-                    # 首次确认白屏，触发回调（用于启动 BetterGI）
-                    _white_triggered = True
-                    if on_white_detected:
-                        try:
-                            on_white_detected()
-                        except Exception as e:
-                            log_func(f"on_white_detected 回调异常: {e}")
+                    if click_on_first_color and white_to_color_count == 1 and not _click_thread:
+                        _click_stop.clear()
+                        _click_result = {}
+                        _click_start_time = time.time()
+                        _click_thread = threading.Thread(
+                            target=_click_game_center,
+                            args=(_click_stop, log_func, win, 1.5),
+                            kwargs={"click_timeout_sec": click_timeout_sec,
+                                    "click_result": _click_result},
+                            daemon=True
+                        )
+                        _click_thread.start()
+                        log_func("检测到第一次彩色，开始循环点击游戏窗口中心")
+                elif pending_phase == "white":
+                    if click_on_first_color and white_to_color_count >= 1 and _click_thread and _click_thread.is_alive():
+                        _click_stop.set()
+                        _click_thread.join(timeout=2)
+                        _click_thread = None
+                        log_func("检测到第二次白屏，停止中心点击")
+                    if not _white_triggered:
+                        # 首次确认白屏，触发回调（用于启动 BetterGI）
+                        _white_triggered = True
+                        if on_white_detected:
+                            try:
+                                on_white_detected()
+                            except Exception as e:
+                                log_func(f"on_white_detected 回调异常: {e}")
                 current_phase = pending_phase
                 phase_frame_count = pending_count
             else:
@@ -1788,14 +2007,36 @@ def wait_genshin_ready(log_func, stop_event, timeout_sec=300, on_window_appear=N
                             # log_func("[截图后等待2秒...]")
                             time.sleep(2)
                             log_func("游戏已进入")
+                            if _click_thread and _click_thread.is_alive():
+                                _click_stop.set()
+                                _click_thread.join(timeout=2)
                             return True
 
         except Exception as e:
             log_func(f"截图异常: {e}")
 
+        # --- 点击超时检测：BetterGI 可能未能自动点进游戏 ---
+        if _click_thread and _click_thread.is_alive():
+            if time.time() - _click_start_time > click_timeout_sec:
+                log_func(f"点击超时（{click_timeout_sec}秒），BetterGI 可能未自动点进游戏")
+                _click_stop.set()
+                _click_thread.join(timeout=2)
+                _click_thread = None
+                # 重置相位状态：允许新的白→彩循环触发重新点击
+                white_to_color_count = 0
+                _click_start_time = 0.0
+                if on_click_timeout:
+                    try:
+                        on_click_timeout()
+                    except Exception as e:
+                        log_func(f"on_click_timeout 回调异常: {e}")
+
         time.sleep(0.3)
 
     log_func("[!] 截图检测超时")
+    if _click_thread and _click_thread.is_alive():
+        _click_stop.set()
+        _click_thread.join(timeout=2)
     return False
 
 
@@ -1851,7 +2092,7 @@ def ocr_genshin_uid_raw(log_func, stop_event, max_retries=5):
             if os.path.isfile(tess_exe):
                 pytesseract.pytesseract.tesseract_cmd = tess_exe
 
-    debug_dir = os.path.join(str(SCRIPT_DIR), "temp")
+    debug_dir = os.path.join(str(_data_base), "temp")
     os.makedirs(debug_dir, exist_ok=True)
 
     for attempt in range(max_retries):
@@ -2388,6 +2629,11 @@ class WorkerThread(threading.Thread):
                     self.log("[最后一个任务] 全局设置要求关闭 TeyvatGuide")
                 else:
                     self.log("[最后一个任务] 全局设置要求保留 TeyvatGuide")
+                force_close_hutao = settings.get("close_hutao_after_all", True)
+                if force_close_hutao:
+                    self.log("[最后一个任务] 全局设置要求关闭胡桃")
+                else:
+                    self.log("[最后一个任务] 全局设置要求保留胡桃")
 
             if acc_type == "hutao":
                 # 胡桃→胡桃且 keep_hutao_alive：跳过杀掉胡桃进程
@@ -2495,6 +2741,46 @@ class WorkerThread(threading.Thread):
                 self.log("关闭 TeyvatGuide 进程...")
                 kill_proc("TeyvatGuide.exe", graceful=False)
                 time.sleep(1)
+
+        # 如果任务过程中关闭了更新弹窗，重启胡桃并点「确认」自动更新
+        global _hutao_update_pending
+        if _hutao_update_pending:
+            _hutao_update_pending = False
+            self.log("胡桃有可用更新，重启并自动更新...")
+            for pn in ["Snap.Hutao.Remastered.exe",
+                       "Snap.Hutao.Remastered.FullTrust.exe"]:
+                kill_proc(pn, graceful=False)
+                time.sleep(1)
+            time.sleep(2)
+            hutao_cfg = load_config().get("snap_hutao", {})
+            sh_app_id = hutao_cfg.get("app_id", "")
+            sh_exe = hutao_cfg.get("exe", "")
+            if sh_app_id:
+                start_msix_app(sh_app_id)
+            elif sh_exe:
+                start_exe(sh_exe)
+
+            # 等待窗口 + 弹窗出现，点击「确认」更新
+            for _ in range(30):
+                time.sleep(1)
+                hw = find_hutao_window()
+                if hw:
+                    break
+            if hw:
+                # 等待更新弹窗出现（最多 30 秒）
+                for _ in range(30):
+                    time.sleep(1)
+                    try:
+                        window = auto.ControlFromHandle(hw["hwnd"])
+                        for ctrl, _ in auto.WalkControl(window, maxDepth=12):
+                            if ctrl.AutomationId == "PrimaryButton":
+                                break
+                        else:
+                            continue
+                        break
+                    except Exception:
+                        continue
+                _click_update_confirm(hw, self.log)
 
         self.log("=" * 50)
         self.log(f"完成。成功: {len(executed)}/{total}  {list(executed)}")
@@ -2613,7 +2899,8 @@ class WorkerThread(threading.Thread):
                     self.log("[!] 原神可能未进入游戏，继续尝试...")
             else:
                 # 截图检测（fallback）
-                if not wait_genshin_ready(self.log, self.stop_event):
+                if not wait_genshin_ready(self.log, self.stop_event,
+                                          click_on_first_color=True):
                     self.log("[!] 原神可能未进入游戏，继续尝试...")
                 if not self.stop_event.is_set():
                     self.log("等待界面渲染...")
@@ -2843,6 +3130,9 @@ class WorkerThread(threading.Thread):
             if hutao_name:
                 self.log(f"=== 胡桃签到: {hutao_name} ===")
                 _run_hutao_checkin(self.log, self.stop_event, [hutao_name])
+                # 签到时已启动胡桃，跳过后续杀进程+重启
+                if find_proc("Snap.Hutao.Remastered.exe"):
+                    skip_hutao_kill = True
             else:
                 self.log("跳过胡桃签到：未配置胡桃账号名")
 
@@ -2887,7 +3177,21 @@ class WorkerThread(threading.Thread):
 
         if not skip_hutao_kill:
             self.log("等待胡桃初始化...")
-            time.sleep(5)
+            # 等待账号加载完成（未登录时 TextControl 显示"尚未登录"）
+            for _ in range(60):
+                if self.stop_event.is_set():
+                    return False, ""
+                hw = find_hutao_window()
+                if hw:
+                    hwnd_ctrl = auto.ControlFromHandle(hw["hwnd"])
+                    result = _find_hutao_current_account(hw, hwnd_ctrl)
+                    if result:
+                        _, name = result
+                        if name and name != "尚未登录":
+                            break
+                time.sleep(0.5)
+            else:
+                self.log("警告: 初始化超时，继续执行")
         else:
             self.log("胡桃已在运行，跳过初始化等待...")
 
@@ -2914,8 +3218,7 @@ class WorkerThread(threading.Thread):
                     self.log("游戏未启动，重试点击...")
 
         if not game_launched:
-            self.log("[!] 无法点击胡桃启动按钮（uiautomation 未安装或窗口异常）")
-            self.log("[!] 请安装: pip install uiautomation")
+            self.log("[!] 无法点击胡桃启动按钮，可能是胡桃版本更新后 UI 结构变化")
             kill_proc("Snap.Hutao.Remastered.exe")
             kill_proc("Snap.Hutao.Remastered.FullTrust.exe")
             return False, ""
@@ -2951,8 +3254,22 @@ class WorkerThread(threading.Thread):
                     self.log("[!] BetterGI 启动失败")
                 else:
                     self.log(f"BetterGI PID={pid}")
+
+            def _on_click_timeout_hutao():
+                """点击超时：BetterGI 未点进游戏，杀进程重启"""
+                self.log("BetterGI 疑似未自动点击，强制关闭后重启...")
+                kill_proc("BetterGI.exe")
+                time.sleep(2)
+                pid = start_bettergi(gi_exe)
+                if pid:
+                    self.log(f"BetterGI 已重启 PID={pid}")
+                else:
+                    self.log("[!] BetterGI 重启失败")
+
             if not wait_genshin_ready(self.log, self.stop_event,
-                                      on_white_detected=_on_white_start_bettergi_hutao):
+                                      on_white_detected=_on_white_start_bettergi_hutao,
+                                      click_on_first_color=True,
+                                      on_click_timeout=_on_click_timeout_hutao):
                 self.log("[!] 原神可能未进入游戏，继续尝试...")
             if not self.stop_event.is_set():
                 time.sleep(8)
@@ -3318,8 +3635,22 @@ class WorkerThread(threading.Thread):
                         self.log("[!] BetterGI 启动失败")
                     else:
                         self.log(f"BetterGI PID={pid}")
+
+                def _on_click_timeout_tg():
+                    """点击超时：BetterGI 未点进游戏，杀进程重启"""
+                    self.log("[TG] BetterGI 疑似未自动点击，强制关闭后重启...")
+                    kill_proc("BetterGI.exe")
+                    time.sleep(2)
+                    pid = start_bettergi(gi_exe)
+                    if pid:
+                        self.log(f"BetterGI 已重启 PID={pid}")
+                    else:
+                        self.log("[!] BetterGI 重启失败")
+
                 if not wait_genshin_ready(self.log, self.stop_event,
-                                          on_white_detected=_on_white_start_bettergi_tg):
+                                          on_white_detected=_on_white_start_bettergi_tg,
+                                          click_on_first_color=True,
+                                          on_click_timeout=_on_click_timeout_tg):
                     self.log("[!] 原神可能未进入游戏，继续尝试...")
                 if not self.stop_event.is_set():
                     time.sleep(8)
@@ -3893,6 +4224,23 @@ class SettingsDialog(tk.Toplevel):
         tk.Label(tg_row, text="  留空则使用内置默认值",
                  bg=COLORS["bg"], fg=COLORS["text_light"],
                  font=("Microsoft YaHei", 8)).pack(side="left")
+
+        # 6c. TeyvatGuide 日志目录（可选，用于验证签到结果）
+        ttk.Label(inner, text="TeyvatGuide 日志目录 (可选)", foreground=label_fg,
+                  background=COLORS["bg"]).pack(anchor="w", **pad)
+        self.tg_log_path_var = tk.StringVar(value=cfg.get("teyvatguide", {}).get("log_path", ""))
+        tg_log_row = tk.Frame(inner, bg=COLORS["bg"])
+        tg_log_row.pack(fill="x", padx=20, pady=(0, 10))
+        ttk.Entry(tg_log_row, textvariable=self.tg_log_path_var, width=entry_width).pack(
+            side="left", fill="x", expand=True)
+        tk.Button(tg_log_row, text="浏览...",
+                  command=lambda: self._browse_dir(self.tg_log_path_var),
+                  bg="#F0F0F0", fg=COLORS["text"],
+                  relief="flat", font=("Microsoft YaHei", 9),
+                  padx=10, cursor="hand2", bd=0).pack(side="left", padx=(5, 0))
+        tk.Label(inner, text="  留空则签到时不读取 TG 日志",
+                 bg=COLORS["bg"], fg=COLORS["text_light"],
+                 font=("Microsoft YaHei", 8)).pack(anchor="w", padx=20, pady=(0, 10))
 
         # 7. 一条龙超时时间 (秒)
         ttk.Label(inner, text="一条龙超时时间 (秒)", foreground=label_fg,
@@ -4517,7 +4865,9 @@ class SettingsDialog(tk.Toplevel):
         if self.teyvatguide_appid_var.get().strip():
             status_lines.append("- TeyvatGuide AppID (已有值，跳过)")
         else:
+            appid = None
             try:
+                # 方案 A: Get-StartApps（适用于多数 Win10/Win11）
                 result = subprocess.run(
                     ["powershell", "-Command",
                      "Get-StartApps | Where-Object { $_.Name -like '*TeyvatGuide*' -or $_.Name -like '*Teyvat*' } | Select-Object -ExpandProperty AppId"],
@@ -4525,14 +4875,72 @@ class SettingsDialog(tk.Toplevel):
                     creationflags=subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
                 )
                 appid = result.stdout.strip()
-                if appid:
-                    self.teyvatguide_appid_var.set(appid)
-                    status_lines.append("✓ TeyvatGuide AppID 已识别")
-                    found_count += 1
-                else:
-                    status_lines.append("✗ TeyvatGuide AppID 未找到")
             except Exception:
+                pass
+
+            if not appid:
+                # 方案 B: Get-AppxPackage + 自动拼接 AppId（更可靠，尤其是 Win11）
+                try:
+                    result = subprocess.run(
+                        ["powershell", "-Command",
+                         "$pkg = Get-AppxPackage | Where-Object { $_.Name -like '*tauri-genshin*' }; "
+                         "if ($pkg) { Write-Output ($pkg.PackageFamilyName + '!TEYVATGUIDE') }"],
+                        capture_output=True, text=True, timeout=10,
+                        creationflags=subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
+                    )
+                    appid = result.stdout.strip()
+                except Exception:
+                    pass
+
+            if appid:
+                self.teyvatguide_appid_var.set(appid)
+                status_lines.append("✓ TeyvatGuide AppID 已识别")
+                found_count += 1
+            else:
                 status_lines.append("✗ TeyvatGuide AppID 未找到")
+
+        # ---- 8. TeyvatGuide 日志目录 ----
+        if self.tg_log_path_var.get().strip():
+            status_lines.append("- TeyvatGuide 日志目录 (已有值，跳过)")
+        else:
+            tg_log_found = False
+            try:
+                # 通过 Get-AppxPackage 获取 PackageFamilyName，拼接日志路径
+                result = subprocess.run(
+                    ["powershell", "-Command",
+                     "$pkg = Get-AppxPackage | Where-Object { $_.Name -like '*tauri-genshin*' }; "
+                     "if ($pkg) { $pf = $pkg.PackageFamilyName; "
+                     "$log_dir = [Environment]::GetFolderPath('LocalApplicationData') + '\\Packages\\' + $pf + '\\LocalCache\\Local\\TeyvatGuide\\logs'; "
+                     "Write-Output $log_dir }"],
+                    capture_output=True, text=True, timeout=10,
+                    creationflags=subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
+                )
+                candidate = result.stdout.strip()
+                if candidate and os.path.isdir(candidate):
+                    self.tg_log_path_var.set(candidate)
+                    status_lines.append("✓ TeyvatGuide 日志目录 已识别")
+                    found_count += 1
+                    tg_log_found = True
+            except Exception:
+                pass
+
+            if not tg_log_found:
+                # 兜底：常见的日志路径模式
+                local_appdata = os.environ.get("LOCALAPPDATA", "")
+                if local_appdata:
+                    packages_dir = os.path.join(local_appdata, "Packages")
+                    if os.path.isdir(packages_dir):
+                        for item in os.listdir(packages_dir):
+                            if "tauri-genshin" in item.lower():
+                                candidate = os.path.join(packages_dir, item, "LocalCache", "Local", "TeyvatGuide", "logs")
+                                if os.path.isdir(candidate):
+                                    self.tg_log_path_var.set(candidate)
+                                    status_lines.append("✓ TeyvatGuide 日志目录 已识别")
+                                    found_count += 1
+                                    tg_log_found = True
+                                    break
+                if not tg_log_found:
+                    status_lines.append("✗ TeyvatGuide 日志目录 未找到")
 
         # 汇总：如果全部跳过，显示提示；否则追加统计
         if found_count == 0 and all("跳过" in line for line in status_lines):
@@ -4590,6 +4998,7 @@ class SettingsDialog(tk.Toplevel):
         self.cfg["snap_hutao"]["app_id"] = self.hutao_appid_var.get().strip()
         self.cfg.setdefault("teyvatguide", {})
         self.cfg["teyvatguide"]["app_id"] = self.teyvatguide_appid_var.get().strip()
+        self.cfg["teyvatguide"]["log_path"] = self.tg_log_path_var.get().strip()
         self.cfg["monitor"]["max_wait_seconds"] = self.timeout_var.get()
         self.cfg.setdefault("tesseract", {})
         self.cfg["tesseract"]["path"] = self.tesseract_var.get().strip()
@@ -5856,8 +6265,8 @@ class SchedulerDialog(tk.Toplevel):
         if not any_enabled and not self.gui.scheduler_event.is_set():
             self.gui.scheduler_event.set()
             self.gui._log("定时器已停止（所有任务已删除或停用）")
-            if self.gui.tray:
-                self.gui._rebuild_tray_menu()
+        if self.gui.tray:
+            self.gui._rebuild_tray_menu()
         self.refresh_btn()
         self.status_var.set(f"已删除 {len(checked_ids)} 个任务")
         self._update_status()
@@ -6249,21 +6658,107 @@ def _run_checkin(log_func=None, stop_event=None, pause_event=None):
             ws.close()
             return False
 
-        # ---- Step 3: 监控控制台确认签到已触发 ----
-        log("[签到] 监控签到执行进度 (最多 15 秒)...")
-        console_msgs = _cdp_collect_console(ws, 15.0)
+        # ---- Step 3: 轮询 DOM 日志区确认签到真正完成 ----
+        log("[签到] 等待签到完成（轮询 DOM 日志区，最多 180 秒）...")
 
-        signin_related = 0
-        for msg in console_msgs:
-            if "[TGHttps]" in msg:
-                signin_related += 1
+        def _cdp_poll_completion(ws_conn, timeout=180, quiet_time=30):
+            """轮询 DOM 日志区 + 控制台，等待签到真正完成。
 
-        if signin_related > 0:
-            log(f"[签到] 检测到 {signin_related} 条签到 API 请求，签到完成")
-        elif len(console_msgs) > 0:
-            log(f"[签到] 检测到 {len(console_msgs)} 条控制台输出，签到已触发")
-        else:
-            log("[签到] 签到已触发")
+            检测策略（任一满足即判定完成）：
+            1. DOM 日志区（.tuso-log）出现「所有账号已执行完毕」
+            2. DOM 日志区出现「全量执行 END」（兜底检测）
+            3. 连续 quiet_time 秒无新的 [TGHttps] 控制台消息（最终兜底）
+            返回 (completed, reason)。
+            """
+            check_interval = 3
+            last_activity = time.time()
+            has_seen_activity = False
+            total_rounds = timeout // check_interval
+
+            for i in range(total_rounds):
+                if _should_stop():
+                    return False, "用户取消"
+
+                # 检查 DOM 日志区
+                signal = _cdp_evaluate(ws_conn, """
+                (function(){
+                    var logs = document.querySelectorAll('.tuso-log');
+                    for(var i=0; i<logs.length; i++){
+                        var tc = logs[i].textContent;
+                        if(tc.indexOf('所有账号已执行完毕') >= 0) return 'all_done';
+                        if(tc.indexOf('全量执行 END') >= 0) return 'end';
+                    }
+                    return '';
+                })()
+                """, timeout=5)
+
+                if signal == 'all_done':
+                    return True, "检测到「所有账号已执行完毕」"
+                elif signal == 'end':
+                    return True, "检测到「全量执行 END」"
+
+                # 收集控制台消息
+                console_msgs = _cdp_collect_console(ws_conn, check_interval)
+                signin_count = sum(1 for m in console_msgs if "[TGHttps]" in m)
+
+                if signin_count > 0:
+                    has_seen_activity = True
+                    last_activity = time.time()
+
+                # 检查静默超时（有活动后连续无活动 → 完成）
+                if has_seen_activity and time.time() - last_activity > quiet_time:
+                    return True, f"签到 API 已静默 {quiet_time} 秒"
+
+                # 进度日志
+                if i > 0 and i % 10 == 0:
+                    elapsed = (i + 1) * check_interval
+                    log(f"[签到] 等待中... ({elapsed}s/{timeout}s)")
+
+            # 超时
+            if has_seen_activity:
+                return True, "超时（检测到签到活动，判定完成）"
+            return True, "超时（未检测到明确完成信号，判定完成）"
+
+        completed, reason = _cdp_poll_completion(ws)
+        log(f"[签到] {reason}")
+        if not completed:
+            ws.close()
+            return False
+
+        # ---- 读取 TeyvatGuide 本地日志（若已配置路径） ----
+        _cfg = load_config()
+        tg_log_path = _cfg.get("teyvatguide", {}).get("log_path", "")
+        if tg_log_path and os.path.isdir(tg_log_path):
+            from datetime import datetime
+            today_str = datetime.now().strftime("%Y-%m-%d")
+            log_file = os.path.join(tg_log_path, f"{today_str}.log")
+            if os.path.isfile(log_file):
+                log("[签到] --- TG 本地日志验证 ---")
+                try:
+                    with open(log_file, "r", encoding="utf-8", errors="ignore") as f:
+                        lines = f.readlines()
+                    # 只取本次签到相关的行（倒序查找最后一次"全量执行"后的内容）
+                    relevant = []
+                    in_last_run = False
+                    for line in reversed(lines):
+                        if "全量执行 END" in line:
+                            in_last_run = True
+                            continue
+                        if "全量执行 START" in line:
+                            break
+                        if in_last_run:
+                            relevant.append(line.strip())
+                    if relevant:
+                        relevant.reverse()
+                        for line in relevant:
+                            log(f"[TG] {line}")
+                    else:
+                        log("[签到] TG 日志未找到本次签到记录")
+                except Exception as e:
+                    log(f"[签到] 读取 TG 日志异常: {e}")
+            else:
+                log(f"[签到] TG 日志文件不存在: {log_file}")
+            log("[签到] --- TG 本地日志验证结束 ---")
 
         ws.close()
         return True
@@ -6406,10 +6901,23 @@ def _run_hutao_checkin(log_func=None, stop_event=None, accounts=None, pause_even
             return False
 
         log("等待胡桃初始化...")
-        if _sleep(5):
-            log("签到已停止")
-            pythoncom.CoUninitialize()
-            return False
+        # 等待账号加载完成（未登录时 TextControl 显示"尚未登录"）
+        for _ in range(60):
+            if _should_stop():
+                log("签到已停止")
+                pythoncom.CoUninitialize()
+                return False
+            hutao_win = find_hutao_window()
+            if hutao_win:
+                hwnd_ctrl = auto.ControlFromHandle(hutao_win["hwnd"])
+                result = _find_hutao_current_account(hutao_win, hwnd_ctrl)
+                if result:
+                    _, name = result
+                    if name and name != "尚未登录":
+                        break
+            time.sleep(0.5)
+        else:
+            log("警告: 初始化超时，继续执行")
     else:
         log("胡桃已在运行")
 
@@ -6418,6 +6926,11 @@ def _run_hutao_checkin(log_func=None, stop_event=None, accounts=None, pause_even
         log("签到已停止")
         pythoncom.CoUninitialize()
         return False
+
+    # 检测更新弹窗：关闭以便正常执行任务
+    hutao_win = find_hutao_window()
+    if hutao_win:
+        _detect_and_dismiss_update_dialog(hutao_win, log)
 
     # 2. 逐个账号签到
     success_count = 0
@@ -7169,6 +7682,14 @@ class GenshinMultiAccountToolGUI:
         if load_checkin_schedule().get("enabled", False):
             self.start_checkin_scheduler()
 
+        # 自动启动定时器调度器（若存在已启用的 schedule 且未在运行）
+        sched_cfg = load_scheduler_config()
+        if sched_cfg.get("schedules") and any(s.get("enabled", True) for s in sched_cfg["schedules"]):
+            if not self.scheduler_thread or not self.scheduler_thread.is_alive():
+                self.scheduler_event.clear()
+                self.scheduler_thread = threading.Thread(target=self._scheduler_loop, daemon=True)
+                self.scheduler_thread.start()
+
     def _setup_styles(self):
         style = ttk.Style()
         try:
@@ -7742,6 +8263,11 @@ class GenshinMultiAccountToolGUI:
                 "签到功能需要 uiautomation 库，请先安装：\npip install uiautomation")
             return
 
+        # 防重入：已有签到线程在运行则拒绝
+        if self.checkin_stop_event and not self.checkin_stop_event.is_set():
+            self._log("[签到] 已有签到任务在运行，请等待完成或手动停止")
+            return
+
         # 若已有签到线程在运行，先停止旧的
         if self.checkin_stop_event:
             self.checkin_stop_event.set()
@@ -7750,10 +8276,20 @@ class GenshinMultiAccountToolGUI:
 
         cfg = load_config()
         def _checkin_wrapper(target_func, *args):
+            self.root.after(0, lambda: self.title_checkin_btn.config(
+                fg=COLORS["text_light"], cursor="arrow"))
+            self.root.after(0, lambda: self.title_checkin_btn.unbind("<Button-1>"))
             self.root.after(0, self._minimize_to_tray)
             try:
                 target_func(*args)
+            except Exception:
+                import traceback
+                self._log(f"[签到] 签到过程发生异常：\n{traceback.format_exc()}")
             finally:
+                self.root.after(0, lambda: self.title_checkin_btn.config(
+                    fg=COLORS["text_white"], cursor="hand2"))
+                self.root.after(0, lambda: self.title_checkin_btn.bind(
+                    "<Button-1>", lambda e: self._do_checkin()))
                 self.checkin_stop_event = None
                 self.root.after(0, lambda: (self.root.deiconify(), self.root.lift(), self.root.focus_force()))
                 self.root.after(0, lambda: self.pause_btn.config(state="disabled", bg="#E0E4E8",
@@ -7768,6 +8304,45 @@ class GenshinMultiAccountToolGUI:
                         kill_proc("Snap.Hutao.Remastered.FullTrust.exe")
                     else:
                         kill_proc("TeyvatGuide.exe")
+
+                # 如果签到过程中关闭了更新弹窗，重启胡桃并点「确认」自动更新
+                global _hutao_update_pending
+                if _hutao_update_pending:
+                    _hutao_update_pending = False
+                    self._log("[签到] 胡桃有可用更新，重启并自动更新...")
+                    kill_proc("Snap.Hutao.Remastered.exe")
+                    kill_proc("Snap.Hutao.Remastered.FullTrust.exe")
+                    time.sleep(2)
+                    c = load_config()
+                    sh_app_id = c.get("snap_hutao", {}).get("app_id", "")
+                    sh_exe = c.get("snap_hutao", {}).get("exe", "")
+                    if sh_app_id:
+                        start_msix_app(sh_app_id)
+                    elif sh_exe:
+                        start_exe(sh_exe)
+
+                    # 等待窗口 + 弹窗出现，点击「确认」
+                    hw = None
+                    for i in range(30):
+                        time.sleep(1)
+                        hw = find_hutao_window()
+                        if hw:
+                            break
+                    if hw:
+                        # 等待更新弹窗出现（最多 30 秒）
+                        for _ in range(30):
+                            time.sleep(1)
+                            try:
+                                window = auto.ControlFromHandle(hw["hwnd"])
+                                for ctrl, _ in auto.WalkControl(window, maxDepth=12):
+                                    if ctrl.AutomationId == "PrimaryButton":
+                                        break
+                                else:
+                                    continue
+                                break
+                            except Exception:
+                                continue
+                        _click_update_confirm(hw, self._log)
 
         if cfg.get("checkin_method", "teyvatguide") == "hutao":
             hutao_names = cfg.get("checkin_hutao_accounts", [])
@@ -7801,12 +8376,11 @@ class GenshinMultiAccountToolGUI:
         cfg = load_scheduler_config()
         if not cfg.get("schedules"):
             return  # 没有任务，不启动
-        # 若已有调度线程在跑则跳过（防止开机自启 + 手动启动双线程）
-        if self.scheduler_thread is not None and self.scheduler_thread.is_alive():
-            return
-        self.scheduler_event.clear()
-        self.scheduler_thread = threading.Thread(target=self._scheduler_loop, daemon=True)
-        self.scheduler_thread.start()
+        # 若调度线程未在运行则启动（__init__ 可能已自动启动）
+        if self.scheduler_thread is None or not self.scheduler_thread.is_alive():
+            self.scheduler_event.clear()
+            self.scheduler_thread = threading.Thread(target=self._scheduler_loop, daemon=True)
+            self.scheduler_thread.start()
         # 开机自启 → 最小化到托盘
         self._minimize_to_tray()
 
@@ -7961,8 +8535,45 @@ class GenshinMultiAccountToolGUI:
                         kill_proc("Snap.Hutao.Remastered.FullTrust.exe")
                     else:
                         kill_proc("TeyvatGuide.exe")
-                    self.task_exec_lock.release()
-                    return
+
+                # 如果之前关闭了更新弹窗以完成任务，现在重启胡桃并点「确认」自动更新
+                global _hutao_update_pending
+                if _hutao_update_pending:
+                    _hutao_update_pending = False
+                    self._log("[定时签到] 胡桃有可用更新，重启并自动更新...")
+                    kill_proc("Snap.Hutao.Remastered.exe")
+                    kill_proc("Snap.Hutao.Remastered.FullTrust.exe")
+                    time.sleep(2)
+                    cfg = load_config()
+                    sh_app_id = cfg.get("snap_hutao", {}).get("app_id", "")
+                    sh_exe = cfg.get("snap_hutao", {}).get("exe", "")
+                    if sh_app_id:
+                        start_msix_app(sh_app_id)
+                    elif sh_exe:
+                        start_exe(sh_exe)
+
+                    # 等待窗口 + 弹窗出现，点击「确认」
+                    hw = None
+                    for i in range(30):
+                        time.sleep(1)
+                        hw = find_hutao_window()
+                        if hw:
+                            break
+                    if hw:
+                        # 等待更新弹窗出现（最多 30 秒）
+                        for _ in range(30):
+                            time.sleep(1)
+                            try:
+                                window = auto.ControlFromHandle(hw["hwnd"])
+                                for ctrl, _ in auto.WalkControl(window, maxDepth=12):
+                                    if ctrl.AutomationId == "PrimaryButton":
+                                        break
+                                else:
+                                    continue
+                                break
+                            except Exception:
+                                continue
+                        _click_update_confirm(hw, self._log)
 
                 self.task_exec_lock.release()
 
@@ -8445,6 +9056,13 @@ class GenshinMultiAccountToolGUI:
         self.log_area.see("end")
         self.log_area.config(state="disabled")
         self._update_log_scrollbar()
+        # 同步落盘，方便问题排查
+        try:
+            log_file = os.path.join(_data_base, "runtime.log")
+            with open(log_file, "a", encoding="utf-8") as f:
+                f.write(text)
+        except Exception:
+            pass
 
     def _clear_log(self):
         self.log_area.config(state="normal")

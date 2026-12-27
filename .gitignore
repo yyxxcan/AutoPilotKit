@@ -1,65 +1,85 @@
-# Build outputs
-dist/
+# ============================================================
+# AutoPilotKit source repository
+# Source code + the assets actually referenced by the code.
+# Build output, backups, logs and local config are NOT tracked.
+# ============================================================
+
+# ---------- Build artifacts ----------
 build/
+build_onedir/
+dist/
 dist_onedir/
-*.zip
-GenshinMultiAccountTool.exe
-*.spec
-*.spec.bak
-*.bak
+dist_installer/
+*.e32.tmp
+*.7z
 
-# Bytecode
+# ---------- Python cache ----------
 __pycache__/
-*.pyc
+*.py[cod]
+*.pyo
 
-# IDE
-.idea/
-*.iml
+# ---------- Backups / old revisions ----------
+*.bak*
+*_bak_*
+_bak_*
+_backup_*/
+_backup_*
+*.prev_*
+gmt_backend_myedit_*
 
-# Logs
-logs/
-*.log
-
-# Temp
-temp/
-release/
-
-# Sensitive (credentials)
+# ---------- Local config and account data ----------
 config.json
-config_with_accounts.json
-
-# Test/debug images
-uid_*.png
-null.jpg
-debug_screenshots/
-template_execute_all.png
-template_expand_arrow.png
-template_script.png
-
-# Large binaries (100MB+ tesseract)
-tesseract-ocr/
-
-# Nested duplicates
-GenshinMultiAccountTool/
-GenshinMultiAccountTool_v5.*/
-GenshinMultiAccountTool_v5.3/
-
-# Build logs
-build_log.txt
-build_out.txt
-build_out2.txt
-build_output.txt
-
-# Automation log
-@AutomationLog.txt
-
-# Runtime config
+config_template.json
+checkin_config.json
 scheduler_config.json
+accounts/
+*.cookie
+*.session
 
-# Duplicate assets
-图层 0 拷贝.ico
-图层 0 拷贝.png
+# ---------- Temporary test scripts ----------
+_t_*.py
 
-# Misc
-.name
+# ---------- Images: only code-referenced ones are kept ----------
+*.png
+!assets/**
+!logo.png
+!down_arrow.png
+!checkbox_checked.png
+!checkbox_unchecked.png
+template_*.png
+*.ico
+!icon.ico
+*.jpg
+*.jpeg
+*.gif
+*.ttf
+*.otf
+
+# ---------- Resource-only directories ----------
+ui_design/
+templates_v3/
+fonts/
+tesseract-ocr/
+debug_screenshots/
+release/
+BetterGI-*/
+BettterGI-*/
+
+# ---------- Logs and temporary output ----------
+logs/
+temp/
 temp_7z/
+*.log
+*.err
+*.txt
+!requirements.txt
+
+# ---------- Docs (not part of source) ----------
+*.md
+!README.md
+
+# ---------- Editor / OS ----------
+.idea/
+.vscode/
+Thumbs.db
+desktop.ini

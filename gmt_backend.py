@@ -11960,13 +11960,17 @@ class SchedGroupWorker(BaseWorker):
         expected_uid = str(task.get("uid") or "").strip()
         # 识别手段分流：两种方式都能核验 —— bettergi 必须有识别调度组；tesseract 走截图 OCR，不需要调度组
         _can_verify = bool(uid_group) if method == "bettergi" else True
-        do_verify = bool(uid_enabled and expected_uid and _can_verify)
-        self.emit_log("info", f"[UID核验] 配置检查：识别开关：{'开' if uid_enabled else '关'}，核验方式：{method}，"
+        # 调度器链路强制核验：不看设置页「UID 识别」总开关，只要配了期望 UID 就必须核验。
+        # 无法核验（没填期望 UID / bettergi 方式没配识别组）直接跳过该账号，绝不盲跑调度组。
+        do_verify = bool(expected_uid and _can_verify)
+        self.emit_log("info", f"[UID核验] 配置检查（调度器强制核验）：识别开关：{'开' if uid_enabled else '关'}，"
+                              f"核验方式：{method}，"
                               f"识别用调度组：{uid_group or '未配置'}，"
                               f"期望 UID：{expected_uid or '未配置'}，是否执行核验：{'是' if do_verify else '否'}")
         if not do_verify:
-            self.emit_log("info", "[调度器] 无 UID 核验需求，直接执行调度组")
-            return True, False
+            self.emit_log("err", "[调度器] 无期望 UID 或识别手段不可用，无法核验账号，"
+                                 "跳过该账号（不盲跑调度组）")
+            return False, False
         self._wait_pausable(0.5)
 
         # 游戏未运行 -> 启动 BetterGI 自动登录后再核验；已在运行 -> 跳过自动登录直接核验

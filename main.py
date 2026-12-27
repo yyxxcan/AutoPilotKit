@@ -1,12 +1,12 @@
 ﻿# -*- coding: utf-8 -*-
 """
-AutoPilotKit 1.0.01 —— 首页界面复刻（设计稿像素级还原版）
+AutoPilotKit 1.0.02 —— 首页界面复刻（设计稿像素级还原版）
 设计稿: 首页.jpg (1366x768)
 基于 PySide6 (Qt for Python)
 """
 # ---------------- 产品标识：改名/升版只改这两行 ----------------
 APP_NAME = "AutoPilotKit"
-APP_VERSION = "1.0.01"
+APP_VERSION = "1.0.02"
 APP_TITLE = f"{APP_NAME} {APP_VERSION}"
 
 import sys
@@ -19602,17 +19602,22 @@ class MainWindow(QMainWindow):
             self._append_log(f"[调度] 定时任务「{s.get('id','')}」到点但未配置有效账号/调度器，跳过",
                              _gbs.LOG_COLORS["warn"])
             return
-        group_total = sum(len(t["groups"]) for t in tasks)
+        group_total = sum(len(t.get("pre_groups") or []) for t in tasks)
         total = len(tasks)
         self._enqueue_launch(f"定时任务「{s.get('id','')}」",
                              lambda: self._engine_fire_sched_now(s, tasks, group_total, total))
 
     def _engine_fire_sched_now(self, s, tasks, group_total, total):
-        w = _gbs.SchedGroupWorker(tasks=tasks, parent=self)
+        # 定时任务与首页「自动化任务」共用同一个完整执行器：OnedragonTaskWorker。
+        # 前置链路缺一不可：启动 BetterGI 自动登录 → 等原神进程 → 账号密码登录 →
+        # 白屏转彩色点击/卡住重启 → UID 核验 → 切号 → 一条龙 → 一条龙前后调度组。
+        # 旧实现用 SchedGroupWorker（只跑调度组那套），其 direct 分支拿到一条龙配置名
+        # 就直接 --startOneDragon，前置动作整段缺失，表现为"到点直接跑一条龙"。
+        w = _gbs.OnedragonTaskWorker(tasks=tasks, cfg=self._cfg)
         self._flog_bind_worker(w)   # 浮窗标题栏「当前任务」上报
         w.log.connect(self._on_sched_worker_log)
         w.progress.connect(lambda cur, tot, txt: (self.ctrl.progress.setValue(cur),
-                                                  txt and self._append_log(f"[进度] {txt}", _gbs.LOG_COLORS["ok"])))
+                                                  self.ctrl.progress.set_total(tot)))
         w.finished.connect(self._on_sched_engine_finished)
         # 任务绑定的 key：本次推送按「sched:<id>」那套配置走
         try:
@@ -19630,7 +19635,8 @@ class MainWindow(QMainWindow):
             self.ctrl.progress.set_total(max(1, total))
         self._set_ctrl_state()
         self._append_log(
-            f"[调度] 定时任务「{s.get('id','')}」到点：执行 {len(tasks)} 个账号、共 {group_total} 个调度组",
+            f"[调度] 定时任务「{s.get('id','')}」到点：执行 {len(tasks)} 个账号、"
+            f"一条龙前后调度组 {group_total} 个（完整流程）",
             _gbs.LOG_COLORS["ok"])
         # 与首页 _start 对齐：任务开始自动最小化窗口，任务结束由 _on_sched_engine_finished 恢复
         if self._tray_read_setting("tray/auto_minimize_on_start", False) and self.isVisible():
@@ -19666,17 +19672,22 @@ class MainWindow(QMainWindow):
                 continue
             acc = acc_by_disp.get(nm) or {}
             mode = str(acc.get("type") or "direct")
-            groups = [g for g in (groups_map.get(nm) or []) if g and g != "未配置"]
+            # 定时行「调度器」列 = 一条龙前后要跑的调度组（与账号编辑弹窗
+            # kind="groups" 同源语义）。完整流程里由 before 决定时机，必须落到
+            # pre_groups；groups 在完整流程里是"UID 不匹配才用的切号组"。
+            _scheduled = [g for g in (groups_map.get(nm) or []) if g and g != "未配置"]
             # 切换账号调度组：账号级唯一配置（accounts[].scheduler_groups），
-            # 只在 UID 识别不匹配时用来切号；切号组不属于任务，不能顶替 groups。
+            # 只在 UID 识别不匹配时用来切号。
             switch_groups = [g for g in _norm_sched(acc.get("scheduler_groups"))
                              if g and g != "未配置"]
             # ★一条龙前后调度组：账号级唯一配置（accounts[].onedragon_sched /
             #   onedragon_when），与定时任务页「执行前后 / 调度器」两列、
             #   自动化任务页「编辑账号」弹窗同源，改一处三处同步★
             # 任务级 account_before / acc.before 仅作旧数据兜底。
-            pre_groups = [g for g in _norm_sched(acc.get("onedragon_sched"))
-                          if g and g != "未配置"]
+            pre_groups = _scheduled or [g for g in _norm_sched(acc.get("onedragon_sched"))
+                                        if g and g != "未配置"]
+            # 完整流程里 groups 只有切号语义，任务组一律走 pre_groups
+            groups = list(switch_groups)
             _when = str(acc.get("onedragon_when") or "").strip()
             if not _when:
                 _when = str((s.get("account_before") or {}).get(nm)
@@ -19684,17 +19695,24 @@ class MainWindow(QMainWindow):
             onedragon = str(acc.get("bettergi_group") or "").strip()
             if onedragon in ("（未配置）", ""):
                 onedragon = ""
-            # 没配调度器就不跑调度器，但自动化任务（一条龙）仍要执行：
-            # 仅当调度组、一条龙前后组、一条龙、胡桃/TG 启动方式全部没有时才跳过该账号
-            if not groups and not pre_groups and not onedragon and mode not in ("hutao", "tg_cdp", "app"):
+            # 完整流程的前提是有一条龙：只配调度组、没配一条龙的账号无法走完整流程，
+            # 这里跳过并留日志（groups 已改为切号组，不再拿它当"有活干"的依据）。
+            if not onedragon and mode not in ("hutao", "tg_cdp", "app"):
+                if pre_groups or groups:
+                    self._append_log(
+                        f"[调度] 账号「{nm}」只配了调度组、未配一条龙配置，"
+                        "完整流程缺一条龙环节，本次跳过", _gbs.LOG_COLORS["warn"])
                 continue
             tasks.append({
                 "name": str(nm),
-                "config_name": str(acc.get("name") or nm),
+                # 一条龙配置名必须取账号的 bettergi_group（与首页 _start_now 同源）。
+                # 旧实现填账号名，账号名≠配置名（如「柳如烟」用「测试」）会去查一个
+                # 不存在的配置，完整流程根本拿不到一条龙。
+                "config_name": str(acc.get("bettergi_group") or "").strip(),
                 "mihoyo": str(acc.get("hutao_account") or nm),
                 "uid": str(acc.get("uid") or ""),
                 "mode": mode,
-                # groups = 本次要执行的调度组；switch_groups = UID 不匹配时的切号组
+                # groups / switch_groups 同为切号组（完整流程只用 groups）
                 "groups": groups,
                 "switch_groups": switch_groups,
                 "pre_groups": pre_groups,
@@ -20357,10 +20375,14 @@ class MainWindow(QMainWindow):
             if only is not None and nm not in only:
                 continue
             groups = [g for g in vals if g and g != "未配置"]
-            if not groups or nm not in acc_by_disp:
+            if nm not in acc_by_disp:
                 continue
             acc = acc_by_disp.get(nm) or {}
             mode = str(acc.get("type") or "direct")
+            # 与调度器任务页同口径：没配调度组，但启动方式是胡桃/TG/本软件时仍保留
+            # （这些链路进游戏后自带登录，不依赖调度组）。旧实现对这类账号一律跳过。
+            if not groups and mode not in ("hutao", "tg_cdp", "app"):
+                continue
             tasks.append({
                 "name": str(nm),
                 "config_name": str(acc.get("name") or nm),
@@ -20368,6 +20390,11 @@ class MainWindow(QMainWindow):
                 "uid": str(acc.get("uid") or ""),
                 "mode": mode,
                 "groups": groups,
+                # 切号调度组：与调度器任务页同口径，UID 不匹配时用它切号。
+                # 旧实现漏传该字段，执行层读不到 switch_groups，一律判"无切号手段"
+                # 并跳过该账号（日志：账号未配置切换账号调度组，无法切换账号）。
+                "switch_groups": [g for g in _norm_sched(acc.get("scheduler_groups"))
+                                  if g and g != "未配置"],
                 # 与调度器任务页同口径：只执行调度组，不带一条龙配置名
                 "skip_onedragon": True,
                 "checkin_before_task": bool(acc.get("checkin_before_task", False)),

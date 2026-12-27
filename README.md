@@ -2,9 +2,9 @@
 
 原神多账号自动化一条龙：站在 BetterGI 前面当「总指挥」，按顺序把多个账号的日常自动跑完，并把签到、定时、通知这些零碎事一起管起来。
 
-**当前版本：1.0.01**
+**当前版本：1.0.02**
 
-- 下载安装包：[AutoPilotKit_Setup_v1.0.01.exe](https://github.com/yyxxcan/AutoPilotKit/releases/download/v1.0.01-20261227/AutoPilotKit_Setup_v1.0.01.exe)
+- 下载安装包：[AutoPilotKit_Setup_v1.0.02.exe](https://github.com/yyxxcan/AutoPilotKit/releases/download/v1.0.02/AutoPilotKit_Setup_v1.0.02.exe)
 - 历史版本与全部发布：[Releases](https://github.com/yyxxcan/AutoPilotKit/releases)
 - 完整说明书：即本文档，从下方「目录」开始按章节看
 
@@ -29,10 +29,11 @@ python main.py
 第一次用请按 **第 1 章 → 第 2 章 → 第 3 章 → 第 4 章 → 第 5 章 → 第 6 章** 依次做完；
 后面章节等你真的要用某个功能时再翻。
 
-## 1.0.01 更新了什么
+## 1.0.02 更新了什么
 
 | 变化 | 说明 | 详见 |
 | --- | --- | --- |
+| 调度器前置补齐（1.0.02） | 智能便签与调度组前置口径统一，调度器 / 定时调度器链路按账号配置执行 | 6.2、第 9~11 章 |
 | 分身版 | 打开分身时自动在子会话里启动一份「分身版」本程序；分身版不能再开分身（防嵌套）；分身版窗口左上角有浅黄「分身」角标 | 13.2、13.4 |
 | 幽境危战等任务参数 | 幽境危战 / 祝圣移涌 / 盛材移涌 / 地脉移涌 / 洞天宝钱 / 参量质变仪 / 励行修远 的参数并入「配置」预设弹窗 | 4.7.1 |
 | 胡桃工具箱入口停用 | 胡桃启动、胡桃签到、关闭胡桃等入口已从界面移除；老配置里的「胡桃启动」自动按「直接启动」处理 | 6.3、7.4 |
@@ -88,7 +89,7 @@ python main.py
 
 ## 2.1 安装包版（推荐给不熟悉电脑的人）
 
-1. 双击安装包 `AutoPilotKit_Setup_v1.0.01.exe`。
+1. 双击安装包 `AutoPilotKit_Setup_v1.0.02.exe`。
 2. 一路点"下一步"。安装路径可以默认，也可以改成 `D:\Programs\AutoPilotKit` 这种非系统盘。
 3. 装完在桌面/开始菜单找到 **AutoPilotKit** 双击打开。
 

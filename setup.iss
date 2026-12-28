@@ -2,7 +2,7 @@
 ; 使用前请先执行 build_onedir.py 生成 dist_onedir 目录
 ; 本文件为 UTF-8 (BOM) 编码，Inno Setup 6/7 均可直接编译
 #define MyAppName "AutoPilotKit"
-#define MyAppVersion "1.0.02"
+#define MyAppVersion "1.0.03"
 #define MyAppPublisher "GenshinAutoTool"
 #define MyAppURL ""
 #define MyAppExeName "AutoPilotKit.exe"

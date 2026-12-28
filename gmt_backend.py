@@ -9158,7 +9158,9 @@ def _fmt_stop_summary(tag, unit, idx, total, done_ok, done_fail, pending,
 
 def monitor_bettergi_log(date_str, timeout_sec, log_func, stop_event=None,
                          log_dir=None, keywords=(), baseline=None,
-                         stall_sec=120, expect_od_config=""):
+                         stall_sec=120, expect_od_config="",
+                         hang_sec=0, hang_confirm_sec=30,
+                         pause_event=None, hang_state=None):
     """监控 BetterGI 运行日志：在超时内出现全部 keywords 即返回 True。
 
     支持"配置组 xxx 执行结束"（keyword="执行结束"）、"进入主界面"（keyword="进入主界面"）
@@ -9182,6 +9184,8 @@ def monitor_bettergi_log(date_str, timeout_sec, log_func, stop_event=None,
       启动救援（还原并前置原神窗口），再静默则判「参数未被接受」提前返回。
       注意：救援只在"还没确认启动"阶段允许；一旦确认启动，救援逻辑永久失效，
       绝不会去碰用户正在用的窗口。
+      （1.0.03 起唯一例外：hang_sec>0 时增加"执行期卡死判定"，只读日志、不碰窗口，
+      命中后交调用方重启任务，详见下方 hang_sec 说明。）
     其它 keywords 场景（如"进入主界面"）不受影响。
 
     人为因素检测：一条龙确认启动后，每 2s 采样一次前台窗口进程，识别并记录用户
@@ -9191,6 +9195,16 @@ def monitor_bettergi_log(date_str, timeout_sec, log_func, stop_event=None,
 
     expect_od_config: 可选，期望的一条龙配置名。见到「参数指定的一条龙配置：X」且
     X 与期望不一致时打 warn（只告警不判失败，避免中文匹配误差误杀）。
+
+    hang_sec: 执行期卡死判定秒数（默认 0 = 关闭，仅一条龙完成判定场景生效）。
+    一条龙确认启动后，若日志连续 hang_sec 秒无任何新增，先告警并进入
+    hang_confirm_sec（默认 30 秒）确认窗口；窗口内日志恢复、用户暂停、用户停止
+    都取消重启；窗口结束仍无更新则置 hang_state["hang"]=True 并返回 False，
+    由调用方关闭 BetterGI 后重新下发同一任务。
+    pause_event: 可选，本软件暂停信号（threading.Event）。未置位视为用户人为暂停，
+    期间不计卡死时长，满足用户「暂停/停止不算卡死」的要求。
+    hang_state: 可选，dict。命中执行期卡死时写入 {"hang": True, "silent_sec": N}，
+    供调用方区分「卡死」与其它失败，避免误触发重启。
     """
     log_func = log_func or (lambda *_: None)
     log_dir = log_dir or _bettergi_log_dir()
@@ -9268,6 +9282,7 @@ def monitor_bettergi_log(date_str, timeout_sec, log_func, stop_event=None,
         _txt += f"｜已耗时 {_fmt_dur(_time.time() - od_t0)}"
         log_func("warn", _txt)
     recovered = False       # 是否已做过一次启动救援（还原并前置原神窗口）
+    hang_pending_at = 0.0   # 执行期卡死确认窗口起点（0 = 未进入，见下方「执行期卡死检测」）
     # —— 人为因素观测（一条龙启动后启用；只统计，不干预）——
     _fg_sample_at = 0.0     # 上次前台采样时间（2s 节流）
     _blur_since = 0.0       # 当前这轮失焦的起点（0 表示游戏在前台）
@@ -9471,6 +9486,56 @@ def monitor_bettergi_log(date_str, timeout_sec, log_func, stop_event=None,
                         log_func("err", f"[BetterGI] 启动后已过 {int(_elapsed)} 秒，仍没见到「参数指定的一条龙配置」/"
                                         "「一条龙任务执行」进度，判定一条龙启动参数没有被接受"
                                         "（单实例拦截/参数未生效），一条龙未启动，提前判失败，不再干等")
+                        _log_od_cost(False)
+                        return False
+            # —— 执行期卡死检测（hang_sec>0 时启用）——
+            # 现场问题：BetterGI 执行一条龙时偶发卡住，日志不再更新、也不写任何报错，
+            # 表现就是「一直卡着，得手动重新运行任务」。旧逻辑「已启动后零干预」只能干等
+            # 到 timeout_sec（一条龙常为 7200s），等于永远发现不了。
+            # 这里补二级判定，不改变「不干扰用户」的前提：
+            #   1) 静默达 hang_sec，先打一条告警并进入 hang_confirm_sec 确认窗口；
+            #   2) 窗口内日志恢复 / 用户暂停 / 用户停止 → 取消重启，计时清零；
+            #   3) 窗口结束仍无更新 → 置 hang_state["hang"]=True 后按失败返回，
+            #      由调用方关闭 BetterGI 并重新下发同一任务（次数由调用方限制）。
+            # 人为因素一律不计卡死（用户明确要求：暂停、停止属人工操作）：
+            #   · 本软件暂停（pause_event 未置位）→ 清零；
+            #   · 原神在前台且近 1.5s 有键鼠输入（用户在玩）→ 清零。
+            if ordered_done and od_started and hang_sec and hang_sec > 0 \
+                    and not (hang_state is not None and hang_state.get("hang")):
+                _now_h = _time.time()
+                _human_why = ""
+                if pause_event is not None and not pause_event.is_set():
+                    _human_why = "本软件处于暂停状态（人为操作）"
+                else:
+                    try:
+                        _fg_h = _foreground_info()
+                    except Exception:
+                        _fg_h = None
+                    if _fg_h is not None and (_fg_h.get("exe") or "") in GAME_EXE_NAMES \
+                            and _fg_h.get("human"):
+                        _human_why = "原神在前台且有键鼠输入（人为操作）"
+                if _human_why:
+                    if hang_pending_at:
+                        log_func("info", f"[BetterGI] 检测到{_human_why}，取消本次卡死重启")
+                    hang_pending_at = 0.0
+                    last_progress = _now_h
+                else:
+                    _silent_h = _now_h - last_progress
+                    if _silent_h < hang_sec:
+                        if hang_pending_at:
+                            log_func("info", "[BetterGI] 日志已恢复更新，取消本次卡死重启")
+                        hang_pending_at = 0.0
+                    elif not hang_pending_at:
+                        hang_pending_at = _now_h
+                        log_func("warn", f"[BetterGI] 已连续 {int(_silent_h)} 秒无日志更新，疑似执行卡住；"
+                                         f"{int(hang_confirm_sec)} 秒内仍无更新将自动重启 BetterGI 并重新下发"
+                                         "本次任务（按停止/暂停或日志恢复即取消）")
+                    elif _now_h - hang_pending_at >= hang_confirm_sec:
+                        log_func("err", f"[BetterGI] 判定执行卡死：日志已 {int(_silent_h)} 秒无任何更新，"
+                                        "准备关闭 BetterGI 并重新下发本次任务")
+                        if hang_state is not None:
+                            hang_state["hang"] = True
+                            hang_state["silent_sec"] = int(_silent_h)
                         _log_od_cost(False)
                         return False
             # od_started 为 True 时：进入"只看完成"状态，这里刻意不做任何事。
@@ -12236,16 +12301,51 @@ class SchedGroupWorker(BaseWorker):
                 if not g_ok:
                     self.emit_log("warn", "[直接] 调度组执行未确认完成，继续执行一条龙")
             self.emit_log("info", f"[直接] 开始执行一条龙：{onedragon}")
-            _od_base = _log_snapshot(_bettergi_log_dir(), date_str)
-            if not start_bettergi_onedragon(gi_exe, onedragon):
-                self.emit_log("err", "[直接] 一条龙启动失败")
-                return False
-            self.emit_log("ok", f"[直接] 「{name}」一条龙启动成功，等待完成...")
-            ok = monitor_bettergi_log(date_str, 7200,
-                                      lambda lv, t: self.emit_log(lv, t),
-                                      self._stop_event,
-                                      keywords=("一条龙和配置组任务结束", "任务结束"),
-                                      baseline=_od_base, expect_od_config=onedragon)
+            # —— 卡死自动重启（1.0.03）：只对「执行期卡死」生效，其它失败语义不变 ——
+            # 用户实测：BetterGI 跑一条龙偶发卡住，日志停更且无报错，只能手动重跑。
+            # 这里按「关闭 BetterGI → 重新下发同一一条龙」重试，最多 _hang_max 次；
+            # 人为停止/暂停、启动失败、参数未生效、真超时都不进入重启分支。
+            _hang_sec = int(self.cfg.get("onedragon_hang_sec", 240) or 0)
+            _hang_max = int(self.cfg.get("onedragon_hang_restart_max", 2) or 0)
+            ok = False
+            for _try_idx in range(0, max(0, _hang_max) + 1):
+                if self._stop_event.is_set():
+                    self.emit_log("warn", "[卡死] 已手动停止，不再重启")
+                    return False
+                if _try_idx:
+                    self.emit_log("warn", f"[卡死] 第 {_try_idx}/{_hang_max} 次自动重启："
+                                          f"关闭 BetterGI 后重新下发一条龙「{onedragon}」")
+                    try:
+                        cleanup_bettergi(lambda lv, t: self.emit_log(lv, t), self._stop_event)
+                    except Exception as _e:
+                        self.emit_log("warn", f"[卡死] 关闭 BetterGI 异常：{_e}")
+                    for _w in range(30):
+                        if self._stop_event.is_set() or not find_proc("BetterGI.exe"):
+                            break
+                        time.sleep(1)
+                _od_base = _log_snapshot(_bettergi_log_dir(), date_str)
+                if not start_bettergi_onedragon(gi_exe, onedragon):
+                    self.emit_log("err", "[直接] 一条龙启动失败")
+                    if _try_idx < _hang_max and not self._stop_event.is_set():
+                        continue
+                    return False
+                self.emit_log("ok", f"[直接] 「{name}」一条龙启动成功，等待完成...")
+                _hang_state = {}
+                ok = monitor_bettergi_log(date_str, 7200,
+                                          lambda lv, t: self.emit_log(lv, t),
+                                          self._stop_event,
+                                          keywords=("一条龙和配置组任务结束", "任务结束"),
+                                          baseline=_od_base, expect_od_config=onedragon,
+                                          hang_sec=_hang_sec, hang_state=_hang_state,
+                                          pause_event=self._pause_event)
+                if ok or self._stop_event.is_set():
+                    break
+                if not _hang_state.get("hang"):
+                    break      # 非卡死（启动失败/参数未生效/超时），沿用原有语义
+                if _try_idx >= _hang_max:
+                    self.emit_log("err", f"[卡死] 已连续重启 {_hang_max} 次仍未恢复，"
+                                         "本次放弃自动重启（不再循环）")
+                    break
             self.emit_log("ok" if ok else "err",
                           f"[直接] 一条龙执行结束：{'已完成' if ok else '未确认完成'}（{onedragon}）")
             if before == "后" and pre_groups:

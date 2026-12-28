@@ -4437,6 +4437,10 @@ def minimize_genshin_window(log_func=None):
 # 原神游戏进程名（国服 YuanShen.exe / 国际服 GenshinImpact.exe），统一小写比对
 GAME_EXE_NAMES = ("yuanshen.exe", "genshinimpact.exe")
 
+# 执行期卡死判定关注的进程（小写）：BetterGI 自身 + 游戏本体。
+# 日志安静时若它们 CPU 仍在增长，说明流程在跑（如自动剧情），不能判卡死。
+_HANG_PROC_NAMES = frozenset(GAME_EXE_NAMES) | {"bettergi.exe"}
+
 # 自动化"自己人"进程：它们的窗口抢到前台属于流程自身行为（遮罩、脚本弹窗、
 # 截图器、胡桃签到窗口），需要把游戏窗口抢回来，否则 BetterGI 会一直暂停。
 # 除游戏和这些进程之外，前台无论是什么程序，都算用户在干别的事，一律让位。
@@ -8255,6 +8259,32 @@ def _log2(log_func, lv, msg):
         pass
 
 
+def _proc_cpu_seconds(names):
+    """累计给定进程名（小写）占用的 CPU 秒数（user+system）。
+
+    用途：执行期卡死判定时区分「真卡死」与「正常但安静」。实测 BetterGI 走自动剧情
+    时日志可连续 8~14 分钟不写一行，但进程仍在截图/OCR，CPU 持续增长；真卡死（脚本
+    线程等待截图或 IPC 无响应）时 CPU 增量为 0。
+    psutil 不可用时返回 None，调用方据此退回纯日志判定。
+    """
+    if not _HAS_PSUTIL:
+        return None
+    total = 0.0
+    try:
+        for proc in psutil.process_iter(["name"]):
+            try:
+                nm = (proc.info.get("name") or "").lower()
+                if nm not in names:
+                    continue
+                ct = proc.cpu_times()
+                total += float(ct.user) + float(ct.system)
+            except Exception:
+                continue
+    except Exception:
+        return None
+    return total
+
+
 def kill_proc(name, log_func=None, stop_event=None, wait_exit=10, graceful=True,
               close_grace=3):
     """结束指定名称进程（graceful=True 先 WM_CLOSE 请其自行退出，超时再强杀；False 直接强杀）。
@@ -9160,7 +9190,7 @@ def monitor_bettergi_log(date_str, timeout_sec, log_func, stop_event=None,
                          log_dir=None, keywords=(), baseline=None,
                          stall_sec=120, expect_od_config="",
                          hang_sec=0, hang_confirm_sec=30,
-                         pause_event=None, hang_state=None):
+                         pause_event=None, hang_state=None, hang_cpu_min=0.5):
     """监控 BetterGI 运行日志：在超时内出现全部 keywords 即返回 True。
 
     支持"配置组 xxx 执行结束"（keyword="执行结束"）、"进入主界面"（keyword="进入主界面"）
@@ -9199,8 +9229,13 @@ def monitor_bettergi_log(date_str, timeout_sec, log_func, stop_event=None,
     hang_sec: 执行期卡死判定秒数（默认 0 = 关闭，仅一条龙完成判定场景生效）。
     一条龙确认启动后，若日志连续 hang_sec 秒无任何新增，先告警并进入
     hang_confirm_sec（默认 30 秒）确认窗口；窗口内日志恢复、用户暂停、用户停止
-    都取消重启；窗口结束仍无更新则置 hang_state["hang"]=True 并返回 False，
-    由调用方关闭 BetterGI 后重新下发同一任务。
+    都取消重启；窗口结束再到 hang_cpu_min 复核进程 CPU 增量，只有 CPU 也没在涨
+    （真卡死）才置 hang_state["hang"]=True 并返回 False，由调用方关闭 BetterGI
+    后重新下发同一任务。
+    为什么必须复核 CPU：实测 BetterGI 走自动剧情时日志可连续 8~14 分钟零输出
+    （"自动剧情：点击黑屏"/对话推进），仅按日志静默判死会误杀正常任务。
+    hang_cpu_min: 确认窗口内 BetterGI+游戏进程的 CPU 增量下限（秒，默认 0.5）。
+    低于该值视为进程没在干活（真卡死）；psutil 不可用时退回纯日志判定。
     pause_event: 可选，本软件暂停信号（threading.Event）。未置位视为用户人为暂停，
     期间不计卡死时长，满足用户「暂停/停止不算卡死」的要求。
     hang_state: 可选，dict。命中执行期卡死时写入 {"hang": True, "silent_sec": N}，
@@ -9283,6 +9318,8 @@ def monitor_bettergi_log(date_str, timeout_sec, log_func, stop_event=None,
         log_func("warn", _txt)
     recovered = False       # 是否已做过一次启动救援（还原并前置原神窗口）
     hang_pending_at = 0.0   # 执行期卡死确认窗口起点（0 = 未进入，见下方「执行期卡死检测」）
+    hang_cpu_base = None    # 确认窗口起点的 CPU 秒数基线（psutil 不可用则为 None）
+    hang_recheck = 0        # 已因「仍在跑」被放行的次数（用于把重复告警降为 info）
     # —— 人为因素观测（一条龙启动后启用；只统计，不干预）——
     _fg_sample_at = 0.0     # 上次前台采样时间（2s 节流）
     _blur_since = 0.0       # 当前这轮失焦的起点（0 表示游戏在前台）
@@ -9525,19 +9562,41 @@ def monitor_bettergi_log(date_str, timeout_sec, log_func, stop_event=None,
                         if hang_pending_at:
                             log_func("info", "[BetterGI] 日志已恢复更新，取消本次卡死重启")
                         hang_pending_at = 0.0
+                        hang_cpu_base = None
                     elif not hang_pending_at:
                         hang_pending_at = _now_h
-                        log_func("warn", f"[BetterGI] 已连续 {int(_silent_h)} 秒无日志更新，疑似执行卡住；"
-                                         f"{int(hang_confirm_sec)} 秒内仍无更新将自动重启 BetterGI 并重新下发"
-                                         "本次任务（按停止/暂停或日志恢复即取消）")
+                        hang_cpu_base = _proc_cpu_seconds(_HANG_PROC_NAMES)
+                        log_func("warn" if not hang_recheck else "info",
+                                 f"[BetterGI] 已连续 {int(_silent_h)} 秒无日志更新，疑似执行卡住；"
+                                 f"{int(hang_confirm_sec)} 秒后将复核进程活跃度，"
+                                 "确实没有在跑才重启（按停止/暂停或日志恢复即取消）")
                     elif _now_h - hang_pending_at >= hang_confirm_sec:
-                        log_func("err", f"[BetterGI] 判定执行卡死：日志已 {int(_silent_h)} 秒无任何更新，"
-                                        "准备关闭 BetterGI 并重新下发本次任务")
-                        if hang_state is not None:
-                            hang_state["hang"] = True
-                            hang_state["silent_sec"] = int(_silent_h)
-                        _log_od_cost(False)
-                        return False
+                        # 二级复核：日志安静 ≠ 卡死。实测 BetterGI 走自动剧情时日志可连续
+                        # 8~14 分钟不写一行（"点击黑屏"/对话推进），但进程仍在截图+OCR，
+                        # CPU 持续增长。只有 CPU 也几乎不涨，才认定真卡死。
+                        _cpu_now = _proc_cpu_seconds(_HANG_PROC_NAMES)
+                        _cpu_used = None
+                        if _cpu_now is not None and hang_cpu_base is not None:
+                            _cpu_used = _cpu_now - hang_cpu_base
+                        if _cpu_used is not None and _cpu_used >= hang_cpu_min:
+                            log_func("info", f"[BetterGI] 已静默 {int(_silent_h)} 秒，但进程仍在运行"
+                                             f"（{int(hang_confirm_sec)} 秒内消耗 CPU {_cpu_used:.1f} 秒），"
+                                             "判定为正常等待（剧情/加载/战斗），继续观察")
+                            hang_recheck += 1
+                            last_progress = _now_h
+                            hang_pending_at = 0.0
+                            hang_cpu_base = None
+                        else:
+                            log_func("err", f"[BetterGI] 判定执行卡死：日志已 {int(_silent_h)} 秒无任何更新"
+                                            + ("，且进程 CPU 无增长" if _cpu_used is not None else "")
+                                            + "，准备关闭 BetterGI 并重新下发本次任务")
+                            if hang_state is not None:
+                                hang_state["hang"] = True
+                                hang_state["silent_sec"] = int(_silent_h)
+                                if _cpu_used is not None:
+                                    hang_state["cpu_used"] = round(_cpu_used, 2)
+                            _log_od_cost(False)
+                            return False
             # od_started 为 True 时：进入"只看完成"状态，这里刻意不做任何事。
             if all(kw in seen for kw in keywords):
                 if ordered_done:

@@ -8285,6 +8285,95 @@ def _proc_cpu_seconds(names):
     return total
 
 
+# ---------------------------------------------------------------- 画面轴（卡死判定辅助）
+_HANG_ACT_SIM = 0.80    # 画面相似度低于此值 → 画面明显在动（判定为"活着"）
+_HANG_FREE_SIM = 0.95   # 画面相似度高于此值 → 画面冻结（配合 CPU 无活动判死）
+
+
+def _hang_genshin_hwnd():
+    """轻量查找原神窗口句柄（排除 BetterGI 自身与 AutoPilotKit 窗口）；找不到返回 0。"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+    except Exception:
+        return 0
+    try:
+        user32 = ctypes.windll.user32
+    except Exception:
+        return 0
+    found = {"hwnd": 0}
+    _PROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def _cb(hwnd, _lp):
+        try:
+            n = user32.GetWindowTextLengthW(hwnd)
+            if n <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(n + 1)
+            user32.GetWindowTextW(hwnd, buf, n + 1)
+            title = buf.value or ""
+        except Exception:
+            return True
+        tl = title.lower()
+        if (("原神" in title) or ("yuanshen" in tl) or ("genshin impact" in tl)) \
+                and ("bettergi" not in tl) and ("更好的原神" not in title) \
+                and ("autopilotkit" not in tl):
+            found["hwnd"] = int(hwnd)
+            return False
+        return True
+
+    try:
+        user32.EnumWindows(_PROC(_cb), 0)
+    except Exception:
+        return 0
+    return found["hwnd"]
+
+
+def _hang_frame_small(hwnd):
+    """抓原神窗口画面并缩成 128x72 灰度小图；失败返回 None。"""
+    if not hwnd:
+        return None
+    try:
+        img, _rect = _lg_grab(hwnd)
+    except Exception:
+        return None
+    if img is None:
+        return None
+    try:
+        import numpy as np
+        from PIL import Image
+        gray = Image.fromarray(img).convert("L").resize((128, 72))
+        return np.asarray(gray, dtype=np.uint8)
+    except Exception:
+        return None
+
+
+def _hang_frame_sim(prev, cur):
+    """两张小灰度图的相似度（0~1）。
+
+    按 16x9 分块：块平均灰度差 <=5 且块内 80% 像素灰度差 <=10 记该块"相似"。
+    实测依据：原神待机呼吸/粒子/水面会让帧帧都不同，"逐块完全相同"永远不成立，
+    所以只能用相似度阈值判"算不算动了"。
+    """
+    try:
+        import numpy as np
+        if prev is None or cur is None or prev.shape != cur.shape:
+            return None
+        h, w = prev.shape
+        bh, bw = h // 9, w // 16
+        if bh < 1 or bw < 1:
+            return None
+        a = prev[:bh * 9, :bw * 16].astype(np.int16).reshape(9, bh, 16, bw)
+        b = cur[:bh * 9, :bw * 16].astype(np.int16).reshape(9, bh, 16, bw)
+        am = a.mean(axis=(1, 3))
+        bm = b.mean(axis=(1, 3))
+        frac = (np.abs(a - b) <= 10).mean(axis=(1, 3))
+        same = (np.abs(am - bm) <= 5) & (frac >= 0.8)
+        return float(same.mean())
+    except Exception:
+        return None
+
+
 def kill_proc(name, log_func=None, stop_event=None, wait_exit=10, graceful=True,
               close_grace=3):
     """结束指定名称进程（graceful=True 先 WM_CLOSE 请其自行退出，超时再强杀；False 直接强杀）。
@@ -9189,8 +9278,11 @@ def _fmt_stop_summary(tag, unit, idx, total, done_ok, done_fail, pending,
 def monitor_bettergi_log(date_str, timeout_sec, log_func, stop_event=None,
                          log_dir=None, keywords=(), baseline=None,
                          stall_sec=120, expect_od_config="",
-                         hang_sec=0, hang_confirm_sec=30,
-                         pause_event=None, hang_state=None, hang_cpu_min=0.5):
+                         hang_sec=0, hang_restart_sec=180, hang_sample_sec=15,
+                         pause_event=None, hang_state=None, hang_cpu_min=0.2,
+                         hang_story_sec=1800, hang_freeze_sec=90, hang_freeze_frames=4,
+                         hang_start_grace=120, hang_frame=True,
+                         hang_act_sim=0.80, hang_free_sim=0.95):
     """监控 BetterGI 运行日志：在超时内出现全部 keywords 即返回 True。
 
     支持"配置组 xxx 执行结束"（keyword="执行结束"）、"进入主界面"（keyword="进入主界面"）
@@ -9226,16 +9318,29 @@ def monitor_bettergi_log(date_str, timeout_sec, log_func, stop_event=None,
     expect_od_config: 可选，期望的一条龙配置名。见到「参数指定的一条龙配置：X」且
     X 与期望不一致时打 warn（只告警不判失败，避免中文匹配误差误杀）。
 
-    hang_sec: 执行期卡死判定秒数（默认 0 = 关闭，仅一条龙完成判定场景生效）。
-    一条龙确认启动后，若日志连续 hang_sec 秒无任何新增，先告警并进入
-    hang_confirm_sec（默认 30 秒）确认窗口；窗口内日志恢复、用户暂停、用户停止
-    都取消重启；窗口结束再到 hang_cpu_min 复核进程 CPU 增量，只有 CPU 也没在涨
-    （真卡死）才置 hang_state["hang"]=True 并返回 False，由调用方关闭 BetterGI
-    后重新下发同一任务。
-    为什么必须复核 CPU：实测 BetterGI 走自动剧情时日志可连续 8~14 分钟零输出
-    （"自动剧情：点击黑屏"/对话推进），仅按日志静默判死会误杀正常任务。
-    hang_cpu_min: 确认窗口内 BetterGI+游戏进程的 CPU 增量下限（秒，默认 0.5）。
-    低于该值视为进程没在干活（真卡死）；psutil 不可用时退回纯日志判定。
+    hang_sec: 执行期卡死「开始观测」门槛（默认 0 = 关闭，仅一条龙完成判定场景生效）。
+    一条龙确认启动后，日志静默满 hang_sec 秒即进入三轴观测（默认 30 秒）。
+    三轴取"或"，任一项有活动即视为在跑、无活动计时清零：
+      · 日志：有新行；
+      · CPU：采样窗口内 BetterGI+游戏进程增量 >= hang_cpu_min；
+      · 画面：原神窗口画面相似度 < hang_act_sim（<80% 说明画面确在变）。
+    hang_restart_sec: 三轴无活动累计到该秒数才判死（默认 180 秒）。
+      取值依据（实测 12-08~12-28 一条龙段 64 段 / 15 小时）：段内最长"正常"静默是
+      战斗类恰好 120 秒（BetterGI 自己会报「中间态等待超过 120000 ms」），180 秒留
+      60 秒余量；而最长的脚本跑 17 分钟却每 30~60 秒写一次「交互或拾取」，所以判据
+      看的是"有没有新日志"，与脚本总时长无关。
+    hang_story_sec: 剧情上下文阈值（默认 1800 秒）。实测段内「自动剧情」静默最长
+      1230 秒，日志层面无法区分"一条龙跑到剧情"与"用户在手动看剧情"，故一旦最近
+      日志是自动剧情/点击黑屏，阈值整体放宽。
+    hang_sample_sec: 三轴采样窗口（默认 15 秒）。
+    hang_freeze_sec / hang_freeze_frames: 画面连续 N 次采样相似度 >= hang_free_sim
+      且累计达 hang_freeze_sec → 提前判死（快速通道，默认 4 次 / 90 秒）。
+    hang_start_grace: 确认开跑后的豁免期（默认 120 秒），覆盖 ONNX 模型加载
+      （实测最长 181 秒），期间只观察不重启。
+    hang_frame: 是否启用画面轴（默认 True）。抓不到帧连续 3 次自动退场，退回日志+CPU。
+    hang_cpu_min: 单窗口 CPU 增量下限（秒，默认 0.2）。psutil 不可用时该轴缺席。
+    命中时写 hang_state["hang"]=True（含 silent_sec / dead_sec / freeze），由调用方
+    关闭 BetterGI 后重新下发同一任务。
     pause_event: 可选，本软件暂停信号（threading.Event）。未置位视为用户人为暂停，
     期间不计卡死时长，满足用户「暂停/停止不算卡死」的要求。
     hang_state: 可选，dict。命中执行期卡死时写入 {"hang": True, "silent_sec": N}，
@@ -9317,9 +9422,17 @@ def monitor_bettergi_log(date_str, timeout_sec, log_func, stop_event=None,
         _txt += f"｜已耗时 {_fmt_dur(_time.time() - od_t0)}"
         log_func("warn", _txt)
     recovered = False       # 是否已做过一次启动救援（还原并前置原神窗口）
-    hang_pending_at = 0.0   # 执行期卡死确认窗口起点（0 = 未进入，见下方「执行期卡死检测」）
-    hang_cpu_base = None    # 确认窗口起点的 CPU 秒数基线（psutil 不可用则为 None）
-    hang_recheck = 0        # 已因「仍在跑」被放行的次数（用于把重复告警降为 info）
+    hang_pending_at = 0.0   # 上次三轴采样时刻（0 = 尚未采样）
+    hang_cpu_base = None    # 上次采样到的 CPU 秒数（None = 尚未采样，psutil 不可用则一直 None）
+    hang_recheck = 0        # 已因「仍在跑」被放行的次数（用于把重复提示降为 info）
+    dead_sec = 0.0          # 三轴均无活动的累计秒数（卡死判定主指标）
+    hang_stage = 0          # 已打过的告警档位（1=标记观察 2=即将重启），防刷屏
+    hang_gray = None        # 上一次画面小图（画面轴基线）
+    hang_freeze_cnt = 0     # 连续"画面冻结"的采样次数（快通道用）
+    hang_frame_ok = True    # 画面轴是否可用（抓不到帧满 3 次自动退场）
+    hang_frame_miss = 0     # 连续抓帧失败次数
+    hang_notice_at = 0.0    # 已提示过"卡死观测就绪"的时刻（只提示一次）
+    last_line = ""          # 最近一行日志正文（判剧情上下文/豁免用）
     # —— 人为因素观测（一条龙启动后启用；只统计，不干预）——
     _fg_sample_at = 0.0     # 上次前台采样时间（2s 节流）
     _blur_since = 0.0       # 当前这轮失焦的起点（0 表示游戏在前台）
@@ -9438,6 +9551,7 @@ def monitor_bettergi_log(date_str, timeout_sec, log_func, stop_event=None,
                                                              "（参数不会转给已在运行的主实例）")
                                         saw_secondary = True
                         last_size[p] = sz
+                        last_line = line.strip()[-200:]
                         last_progress = _time.time()
                 except Exception:
                     pass
@@ -9525,21 +9639,29 @@ def monitor_bettergi_log(date_str, timeout_sec, log_func, stop_event=None,
                                         "（单实例拦截/参数未生效），一条龙未启动，提前判失败，不再干等")
                         _log_od_cost(False)
                         return False
-            # —— 执行期卡死检测（hang_sec>0 时启用）——
-            # 现场问题：BetterGI 执行一条龙时偶发卡住，日志不再更新、也不写任何报错，
-            # 表现就是「一直卡着，得手动重新运行任务」。旧逻辑「已启动后零干预」只能干等
-            # 到 timeout_sec（一条龙常为 7200s），等于永远发现不了。
-            # 这里补二级判定，不改变「不干扰用户」的前提：
-            #   1) 静默达 hang_sec，先打一条告警并进入 hang_confirm_sec 确认窗口；
-            #   2) 窗口内日志恢复 / 用户暂停 / 用户停止 → 取消重启，计时清零；
-            #   3) 窗口结束仍无更新 → 置 hang_state["hang"]=True 后按失败返回，
-            #      由调用方关闭 BetterGI 并重新下发同一任务（次数由调用方限制）。
-            # 人为因素一律不计卡死（用户明确要求：暂停、停止属人工操作）：
-            #   · 本软件暂停（pause_event 未置位）→ 清零；
-            #   · 原神在前台且近 1.5s 有键鼠输入（用户在玩）→ 清零。
+            # —— 执行期卡死检测（三轴：日志 + 进程 CPU + 画面，hang_sec>0 时启用）——
+            # 现场问题：一条龙跑着跑着卡住，日志停更、不写报错，旧逻辑只能干等到
+            # timeout_sec（常 7200s），用户只能手动重跑。实测（12-08~12-28，一条龙段
+            # 64 段 / 15 小时，只统计「一条龙任务执行:」到「一条龙和配置组任务结束」）：
+            #   · 段内 >=120s 静默 19 次：人为暂停 3、自动剧情 7（最长 1230s）、
+            #     杂项 3、ONNX 加载 1、战斗 4（恰好 120s，BetterGI 会自己报
+            #     「中间态等待超过 120000 ms」）；
+            #   · 长脚本不影响判定：最长脚本跑 17 分钟，但每 30~60 秒写一次
+            #     「交互或拾取」。判据看"有没有新日志"，不看"任务跑了多久"。
+            # 三轴取"或"：任一项有活动即视为在跑，累计清零。
+            #   日志有新行 / CPU 窗口增量 >= hang_cpu_min / 画面相似度 < hang_act_sim。
+            # 无活动累计分档（默认）：60s 标记 → 150s 告警 → 180s 判死返 False；
+            # 剧情上下文（最近日志是自动剧情/点击黑屏）整体放宽到 1800s；
+            # 画面连续 4 次相似度 >=95% 且累计 90s → 提前判死（快通道）。
+            # 人为因素一律不计：本软件暂停、用户点停止、原神在前台且近 1.5s 有键鼠输入。
             if ordered_done and od_started and hang_sec and hang_sec > 0 \
                     and not (hang_state is not None and hang_state.get("hang")):
                 _now_h = _time.time()
+                _story_h = ("自动剧情" in last_line) or ("点击黑屏" in last_line) \
+                           or ("点击底部三角形" in last_line)
+                _restart_h = hang_story_sec if _story_h else hang_restart_sec
+                _mark_h = max(60, int(_restart_h * 0.35))
+                _alert_h = max(90, int(_restart_h * 0.8))
                 _human_why = ""
                 if pause_event is not None and not pause_event.is_set():
                     _human_why = "本软件处于暂停状态（人为操作）"
@@ -9551,52 +9673,120 @@ def monitor_bettergi_log(date_str, timeout_sec, log_func, stop_event=None,
                     if _fg_h is not None and (_fg_h.get("exe") or "") in GAME_EXE_NAMES \
                             and _fg_h.get("human"):
                         _human_why = "原神在前台且有键鼠输入（人为操作）"
+                _silent_h = _now_h - last_progress
                 if _human_why:
-                    if hang_pending_at:
-                        log_func("info", f"[BetterGI] 检测到{_human_why}，取消本次卡死重启")
-                    hang_pending_at = 0.0
+                    if dead_sec:
+                        log_func("info", f"[BetterGI] 检测到{_human_why}，取消本次卡死判定")
+                    dead_sec = 0.0
+                    hang_stage = 0
+                    hang_freeze_cnt = 0
+                    hang_cpu_base = None
+                    hang_gray = None
                     last_progress = _now_h
+                elif _silent_h < hang_sec:
+                    if dead_sec:
+                        log_func("info", "[BetterGI] 日志已恢复更新，解除卡死标记")
+                    dead_sec = 0.0
+                    hang_stage = 0
+                    hang_freeze_cnt = 0
+                    hang_cpu_base = None
+                    hang_gray = None
+                elif od_run_at and _now_h - od_run_at < hang_start_grace:
+                    # 开跑后的豁免期：ONNX 模型加载实测最长 181s，此间只观察不重启
+                    if not hang_notice_at:
+                        hang_notice_at = _now_h
+                        log_func("info", f"[BetterGI] 卡死观测已就绪（三轴：日志/CPU/画面），"
+                                        f"开跑 {hang_start_grace} 秒内只观察不重启")
+                    dead_sec = 0.0
+                    hang_stage = 0
+                    hang_freeze_cnt = 0
+                    hang_cpu_base = None
+                    hang_gray = None
                 else:
-                    _silent_h = _now_h - last_progress
-                    if _silent_h < hang_sec:
-                        if hang_pending_at:
-                            log_func("info", "[BetterGI] 日志已恢复更新，取消本次卡死重启")
-                        hang_pending_at = 0.0
-                        hang_cpu_base = None
-                    elif not hang_pending_at:
-                        hang_pending_at = _now_h
-                        hang_cpu_base = _proc_cpu_seconds(_HANG_PROC_NAMES)
-                        log_func("warn" if not hang_recheck else "info",
-                                 f"[BetterGI] 已连续 {int(_silent_h)} 秒无日志更新，疑似执行卡住；"
-                                 f"{int(hang_confirm_sec)} 秒后将复核进程活跃度，"
-                                 "确实没有在跑才重启（按停止/暂停或日志恢复即取消）")
-                    elif _now_h - hang_pending_at >= hang_confirm_sec:
-                        # 二级复核：日志安静 ≠ 卡死。实测 BetterGI 走自动剧情时日志可连续
-                        # 8~14 分钟不写一行（"点击黑屏"/对话推进），但进程仍在截图+OCR，
-                        # CPU 持续增长。只有 CPU 也几乎不涨，才认定真卡死。
+                    if hang_pending_at == 0.0 or _now_h - hang_pending_at >= hang_sample_sec:
+                        # 采样 1/2：进程 CPU 增量
                         _cpu_now = _proc_cpu_seconds(_HANG_PROC_NAMES)
-                        _cpu_used = None
+                        _delta = None
                         if _cpu_now is not None and hang_cpu_base is not None:
-                            _cpu_used = _cpu_now - hang_cpu_base
-                        if _cpu_used is not None and _cpu_used >= hang_cpu_min:
-                            log_func("info", f"[BetterGI] 已静默 {int(_silent_h)} 秒，但进程仍在运行"
-                                             f"（{int(hang_confirm_sec)} 秒内消耗 CPU {_cpu_used:.1f} 秒），"
-                                             "判定为正常等待（剧情/加载/战斗），继续观察")
-                            hang_recheck += 1
-                            last_progress = _now_h
-                            hang_pending_at = 0.0
-                            hang_cpu_base = None
+                            _delta = _cpu_now - hang_cpu_base
+                        hang_cpu_base = _cpu_now
+                        # 采样 2/2：画面相似度（抓不到帧就让画面轴退场，不刷屏）
+                        _sim = None
+                        if hang_frame and hang_frame_ok:
+                            try:
+                                _hwnd_h = _hang_genshin_hwnd()
+                                _small_h = _hang_frame_small(_hwnd_h) if _hwnd_h else None
+                            except Exception:
+                                _small_h = None
+                            if _small_h is None:
+                                hang_frame_miss += 1
+                                if hang_frame_miss >= 3:
+                                    hang_frame_ok = False
+                                    log_func("info", "[BetterGI] 抓不到游戏画面"
+                                                     "（独占全屏或窗口最小化），"
+                                                     "本次卡死判定退回日志+CPU 双轴")
+                            else:
+                                hang_frame_miss = 0
+                                if hang_gray is not None:
+                                    _sim = _hang_frame_sim(hang_gray, _small_h)
+                                hang_gray = _small_h
+                        hang_pending_at = _now_h
+                        # 画面轴只在"完全冻结"（相似度 >= hang_free_sim）时才算无活动；
+                        # 轻微变化（待机呼吸/粒子/渲染抖动，相似度 0.80~0.95）一律按
+                        # "还在跑"处理——宁可漏判也不误判，误重启比多等更伤。
+                        _cpu_live = (_delta is not None and _delta >= hang_cpu_min)
+                        _screen_live = (_sim is not None and _sim < hang_free_sim)
+                        if _cpu_live or _screen_live:
+                            if dead_sec >= _mark_h:
+                                if _cpu_live:
+                                    _why_live = "进程仍在运行"
+                                elif _sim is not None and _sim < hang_act_sim:
+                                    _why_live = f"画面仍在变化（相似度 {int(_sim * 100)}%）"
+                                else:
+                                    _why_live = f"画面仍有轻微变化（相似度 {int(_sim * 100)}%）"
+                                log_func("info", f"[BetterGI] 日志已静默 {int(_silent_h)} 秒，"
+                                                 f"但{_why_live}，判定为正常等待"
+                                                 "（剧情/加载/战斗），继续观察")
+                                hang_recheck += 1
+                            dead_sec = 0.0
+                            hang_stage = 0
+                            hang_freeze_cnt = 0
                         else:
-                            log_func("err", f"[BetterGI] 判定执行卡死：日志已 {int(_silent_h)} 秒无任何更新"
-                                            + ("，且进程 CPU 无增长" if _cpu_used is not None else "")
-                                            + "，准备关闭 BetterGI 并重新下发本次任务")
-                            if hang_state is not None:
-                                hang_state["hang"] = True
-                                hang_state["silent_sec"] = int(_silent_h)
-                                if _cpu_used is not None:
-                                    hang_state["cpu_used"] = round(_cpu_used, 2)
-                            _log_od_cost(False)
-                            return False
+                            # 走到这里 = 日志静默 + CPU 不动 + 画面冻结（画面轴缺席时只看前两项）
+                            dead_sec += hang_sample_sec
+                            if _sim is not None:
+                                hang_freeze_cnt += 1
+                            else:
+                                hang_freeze_cnt = 0
+                    _freeze_hit = (hang_freeze_cnt >= hang_freeze_frames
+                                   and dead_sec >= hang_freeze_sec)
+                    if dead_sec >= _restart_h or _freeze_hit:
+                        if _freeze_hit and dead_sec < _restart_h:
+                            _why_hang = (f"画面连续 {hang_freeze_cnt} 次采样相似度 ≥"
+                                         f"{int(hang_free_sim * 100)}%，进程与日志均无活动")
+                        else:
+                            _why_hang = "日志无更新、进程无 CPU 活动、画面无变化"
+                        log_func("err", f"[BetterGI] 判定执行卡死：{_why_hang}，已累计 "
+                                        f"{int(dead_sec)} 秒（日志静默 {int(_silent_h)} 秒），"
+                                        "准备关闭 BetterGI 并重新下发本次任务")
+                        if hang_state is not None:
+                            hang_state["hang"] = True
+                            hang_state["silent_sec"] = int(_silent_h)
+                            hang_state["dead_sec"] = int(dead_sec)
+                            hang_state["freeze"] = bool(_freeze_hit)
+                        _log_od_cost(False)
+                        return False
+                    if dead_sec >= _alert_h and hang_stage < 2:
+                        hang_stage = 2
+                        _ctx_h = "（当前处于自动剧情场景，阈值已放宽）" if _story_h else ""
+                        log_func("warn", f"[BetterGI] 三轴均无活动 {int(dead_sec)} 秒{_ctx_h}，"
+                                        f"疑似卡住，再观察 "
+                                        f"{int(max(1, _restart_h - dead_sec))} 秒即自动重启"
+                                        "（按停止/暂停或日志恢复即取消）")
+                    elif dead_sec >= _mark_h and hang_stage < 1:
+                        hang_stage = 1
+                        log_func("warn", f"[BetterGI] 日志已 {int(_silent_h)} 秒无更新，"
+                                        "进程与画面也无活动，开始标记观察（未到重启阈值）")
             # od_started 为 True 时：进入"只看完成"状态，这里刻意不做任何事。
             if all(kw in seen for kw in keywords):
                 if ordered_done:
@@ -12364,7 +12554,10 @@ class SchedGroupWorker(BaseWorker):
             # 用户实测：BetterGI 跑一条龙偶发卡住，日志停更且无报错，只能手动重跑。
             # 这里按「关闭 BetterGI → 重新下发同一一条龙」重试，最多 _hang_max 次；
             # 人为停止/暂停、启动失败、参数未生效、真超时都不进入重启分支。
-            _hang_sec = int(self.cfg.get("onedragon_hang_sec", 240) or 0)
+            # 日志静默多久开始观测 / 双轴无活动多久重启 / 最多重启几次，均可配
+            _hang_sec = int(self.cfg.get("onedragon_hang_sec", 30) or 0)
+            _hang_restart_sec = int(self.cfg.get("onedragon_hang_restart_sec", 180) or 0)
+            _hang_story_sec = int(self.cfg.get("onedragon_hang_story_sec", 1800) or 0)
             _hang_max = int(self.cfg.get("onedragon_hang_restart_max", 2) or 0)
             ok = False
             for _try_idx in range(0, max(0, _hang_max) + 1):
@@ -12395,7 +12588,10 @@ class SchedGroupWorker(BaseWorker):
                                           self._stop_event,
                                           keywords=("一条龙和配置组任务结束", "任务结束"),
                                           baseline=_od_base, expect_od_config=onedragon,
-                                          hang_sec=_hang_sec, hang_state=_hang_state,
+                                          hang_sec=_hang_sec,
+                                          hang_restart_sec=_hang_restart_sec,
+                                          hang_story_sec=_hang_story_sec,
+                                          hang_state=_hang_state,
                                           pause_event=self._pause_event)
                 if ok or self._stop_event.is_set():
                     break

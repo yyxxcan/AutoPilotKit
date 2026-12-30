@@ -840,6 +840,21 @@ class NotesPoller:
                 "extra_reward": bool(daily.get(
                     "is_extra_task_reward_received",
                     data.get("is_extra_task_reward_received", False))),
+                # 以下为 dailyNote 才返回的历练点明细，小组件接口为 None/空
+                "stored": daily.get("stored_attendance"),
+                "stored_countdown": daily.get("stored_attendance_refresh_countdown"),
+                "attendance_visible": bool(daily.get("attendance_visible", False)),
+                "attendance": [
+                    {"status": (r or {}).get("status"),
+                     "progress": (r or {}).get("progress")}
+                    for r in (daily.get("attendance_rewards") or [])
+                    if isinstance(r, dict)
+                ],
+                "rewards": [
+                    (r or {}).get("status")
+                    for r in (daily.get("task_rewards") or [])
+                    if isinstance(r, dict)
+                ],
             },
             "home_coin": {
                 "current": data.get("current_home_coin"),

@@ -773,16 +773,23 @@ class _NoteCard(QWidget):
         else:
             self.rows["resin"].set_data("—", "未获取到体力数据", None)
 
-        # 2 每日委托
+        # 2 每日委托（历练点进度 + 奖励领取状态，对齐胡桃便签：x/4 + 额外奖励状态）
         daily = note.get("commission") or {}
         fin, tot = daily.get("finished") or 0, daily.get("total") or 0
         if tot:
-            if cls.get("daily_done"):
-                sub = "已完成，奖励已领"
+            if cls.get("daily_done") or daily.get("extra_reward"):
+                sub = "历练点 · 奖励已领"
             elif int(fin) >= int(tot):
-                sub = "已完成，奖励未领"
+                sub = "历练点已满 · 待领奖"
             else:
-                sub = "还剩 {} 个".format(int(tot) - int(fin))
+                sub = "历练点 · 还差 {} 个".format(int(tot) - int(fin))
+            stored = daily.get("stored")
+            try:
+                stored_v = float(stored or 0)
+            except (TypeError, ValueError):
+                stored_v = 0.0
+            if stored_v > 0:
+                sub += " · 储备 {:.0f}".format(stored_v)
             self.rows["daily"].set_data("{}/{}".format(int(fin), int(tot)), sub,
                                         float(fin) / float(tot))
         else:

@@ -12573,6 +12573,7 @@ class MainWindow(QMainWindow):
             ("启动游戏", "start.png", 40, 7),
             ("桌面分身", "session.png", 40, 8),
             ("通知", "notify.png", 40, 9),
+            ("便签", "list.png", 40, 10),
         ]
         for idx, (text, img, h, page) in enumerate(items):
             b = menu_btn(text, img)
@@ -12845,6 +12846,29 @@ class MainWindow(QMainWindow):
             _l.addWidget(QLabel("通知页加载失败：{}".format(_e)))
             self.stack.addWidget(_w)
             print("[通知] 页面构建失败:", _e)
+        # 10 便签（独立模块 notes_page，零 QSS 自绘；数据复用便签轮询结果）
+        self._notes_page = None
+        try:
+            from notes_page import create_page as _create_nts_page
+            self._notes_page = _create_nts_page()
+            self.stack.addWidget(self._notes_page)
+            try:
+                self._notes_page.set_notifier(lambda t: self._on_notes_log("info", t))
+            except Exception:
+                pass
+            try:
+                _snap = getattr(self._notes_worker, "last_snapshot", None)
+                if _snap:
+                    self._notes_page.set_snapshot(_snap)
+            except Exception:
+                pass
+        except Exception as _e:
+            self._notes_page = None
+            _w = QWidget()
+            _l = QVBoxLayout(_w)
+            _l.addWidget(QLabel("便签页加载失败：{}".format(_e)))
+            self.stack.addWidget(_w)
+            print("[便签] 页面构建失败:", _e)
         # 设置页构建完成，「启用全局热键」开关此刻才存在：补绑定并完成首次注册
         try:
             self._hk_bind_switch()
@@ -18652,6 +18676,12 @@ class MainWindow(QMainWindow):
         # 树脂数据供定时调用页「便签」模式按体力阈值触发
         if hasattr(w, "resin_updated"):
             w.resin_updated.connect(self._on_notes_resin)
+        # 整轮便签结果推给便签页（页面只做展示，不重复请求接口）
+        if hasattr(w, "note_updated") and getattr(self, "_notes_page", None) is not None:
+            try:
+                w.note_updated.connect(self._notes_page.set_snapshot)
+            except Exception:
+                pass
         w.start()
 
     def _on_notes_resin(self, resin_map):
@@ -34907,7 +34937,7 @@ $r -join "`n"
         与主窗口在同一帧上色，不出现「有的先有的后」。
         """
         _seen = set()
-        for _attr in ("_notify_page", "_desktop_session_page", "_game_launch_page"):
+        for _attr in ("_notify_page", "_desktop_session_page", "_game_launch_page", "_notes_page"):
             _pg = getattr(self, _attr, None)
             if _pg is None:
                 continue

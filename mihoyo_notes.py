@@ -48,6 +48,13 @@ APP_HEADERS = {
 
 DAILY_NOTE_URL = ("https://api-takumi-record.mihoyo.com/"
                   "game_record/genshin/api/dailyNote")
+# 实时便签小组件接口：战绩详情接口 dailyNote 会撞米游社人机验证（retcode=1034，
+# 必须过极验才放行），而这条小组件通路走 stoken 直连、不经过该风控。
+# 树脂 / 委托 / 宝钱 / 派遣 / 励行修远都齐；参量质变仪与周本减免它不返回。
+WIDGET_NOTE_URL = ("https://api-takumi-record.mihoyo.com/"
+                   "game_record/app/genshin/aapi/widget/v2?game_id=2")
+# 小组件接口配套的签名盐（X6，与 x-rpc-client_type=2 配对使用）
+SALT_X6 = "t0qEgfub6cvueAPgR5m9aQWWVciEer7v"
 ACT_CALENDAR_URL = ("https://api-takumi-record.mihoyo.com/"
                     "game_record/genshin/api/act_calendar")
 ACT_CALENDAR_URL_APP = ("https://api-takumi-record.mihoyo.com/"
@@ -158,15 +165,18 @@ def gen_hex(n):
     return "".join(random.choices("0123456789abcdef", k=n))
 
 
-def get_ds(query=None, body=None):
-    """米游社新版 DS（app salt）。query 为 GET 参数 dict，body 为 POST json dict。"""
+def get_ds(query=None, body=None, salt=SALT):
+    """米游社新版 DS（app salt）。query 为 GET 参数 dict，body 为 POST json dict。
+
+    salt 默认用战绩 web 盐（X4）；小组件接口要用 SALT_X6，按需传入。
+    """
     t = str(int(time.time()))
     r = str(random.randint(100000, 200000))
     q = "&".join(f"{k}={query[k]}" for k in sorted(query or {}))
     b = (json.dumps(body, ensure_ascii=False, separators=(",", ":"))
          if body else "")
     s = hashlib.md5(
-        f"salt={SALT}&t={t}&r={r}&b={b}&q={q}".encode()).hexdigest()
+        f"salt={salt}&t={t}&r={r}&b={b}&q={q}".encode()).hexdigest()
     return f"{t},{r},{s}"
 
 
@@ -720,14 +730,64 @@ class NotesPoller:
         with urllib.request.urlopen(req, timeout=15) as resp:
             return json.loads(resp.read().decode("utf-8")), str(uid)
 
+    def _widget_tokens(self, cookies: dict) -> dict:
+        """小组件接口走 stoken 鉴权，整理 stoken / mid / stuid 三元组。"""
+        return {
+            "stoken": str(cookies.get("stoken_v2") or cookies.get("stoken")
+                          or ""),
+            "mid": str(cookies.get("ltmid_v2") or cookies.get("account_mid_v2")
+                       or cookies.get("mid") or ""),
+            "stuid": str(cookies.get("stuid") or cookies.get("ltuid_v2")
+                         or cookies.get("ltuid") or ""),
+        }
+
+    def _request_widget_note(self, cookies: dict):
+        """走小组件便签接口取数（stoken 直连，不经战绩详情页的极验风控）。
+
+        返回 (原始响应 JSON, uid)。缺 stoken / mid 直接抛 RuntimeError。
+        """
+        tok = self._widget_tokens(cookies)
+        if not all(tok.values()):
+            raise RuntimeError("账号缺少 stoken / mid，无法走小组件便签接口")
+        headers = dict(APP_HEADERS)
+        headers["x-rpc-client_type"] = "2"      # 小组件接口固定 client_type=2
+        headers["Accept"] = "application/json"
+        headers["Referer"] = "https://app.mihoyo.com"
+        headers["Origin"] = "https://app.mihoyo.com"
+        device_id = cookies.get("device_id") or _fallback_device_id()
+        if device_id:
+            headers["x-rpc-device_id"] = device_id
+        headers["DS"] = get_ds({"game_id": "2"}, salt=SALT_X6)
+        headers["Cookie"] = (f"stoken={tok['stoken']};"
+                             f"mid={tok['mid']};stuid={tok['stuid']}")
+        req = urllib.request.Request(WIDGET_NOTE_URL, headers=headers,
+                                     method="GET")
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return data, str(cookies.get("_game_uid") or tok["stuid"])
+
     def fetch_notes(self, cookies: dict) -> dict:
         """拉取单账号完整便签并结构化。失败抛 RuntimeError。
 
-        撞上登录态失效（10001 / -100 / 1034）时，先自动把胡桃工具箱里同一账号的
-        最新令牌同步进来并重试一次（Cookie 自动刷新）；仍失败才如实报错。
+        先走战绩详情接口 dailyNote（字段最全）；拿不到时依次兜底：
+        1) 小组件便签接口 widget/v2（stoken 直连，绕过战绩接口的人机验证）
+        2) 把胡桃工具箱里同账号最新令牌同步进来，重试一次 dailyNote
+        仍失败才如实报错。
         """
         data, uid = self._request_daily_note(cookies)
-        if data.get("retcode") in LOGIN_INVALID_CODES:
+        if data.get("retcode") == 0:
+            return self._structure(data.get("data") or {}, uid)
+        first_rc = data.get("retcode")
+        widget_err = ""
+        try:
+            wdata, wid = self._request_widget_note(cookies)
+            if wdata.get("retcode") == 0:
+                return self._structure(wdata.get("data") or {}, wid,
+                                       source="widget")
+            widget_err = f"retcode={wdata.get('retcode')}"
+        except Exception as e:                             # noqa: BLE001
+            widget_err = str(e)
+        if first_rc in LOGIN_INVALID_CODES:
             merged = sync_cookies_from_hutao(
                 cookies, os.path.dirname(self.accounts_dir or ""))
             if merged:
@@ -735,16 +795,19 @@ class NotesPoller:
                 cookies.update(merged)
                 self._save_cookies(cookies)
                 data, uid = self._request_daily_note(cookies)
-        if data.get("retcode") != 0:
-            raise RuntimeError(
-                f"便签获取失败 retcode={data.get('retcode')} "
-                f"{data.get('message')}（已尝试自动刷新 Cookie 仍失败，请重新登录米游社）")
-        d = data.get("data") or {}
-        return self._structure(d, uid)
+                if data.get("retcode") == 0:
+                    return self._structure(data.get("data") or {}, uid)
+        raise RuntimeError(
+            f"便签获取失败 retcode={first_rc} {data.get('message')}"
+            f"（小组件接口同样失败：{widget_err or '未尝试'}）")
 
-    def _structure(self, data: dict, uid: str) -> dict:
+    def _structure(self, data: dict, uid: str, source: str = "dailyNote") -> dict:
+        # 小组件接口把委托字段放在顶层、不返回 daily_task 段，这里统一兜底
         daily = data.get("daily_task") or {}
-        tf = data.get("transformer") or {}
+        # 参量质变仪只有战绩详情接口返回；小组件接口没有这一段，保持 None，
+        # 让界面能区分「账号确实没有」和「当前接口不提供」
+        tf_raw = data.get("transformer")
+        tf = tf_raw if isinstance(tf_raw, dict) else {}
         tf_rec = tf.get("recovery_time") or {}
         tf_ready = bool(tf.get("obtained")) and bool(tf_rec.get("reached"))
         tf_remain = ""
@@ -763,30 +826,43 @@ class NotesPoller:
                         rt, exp_remain_sec) if exp_remain_sec is not None else int(rt)
         return {
             "uid": uid,
+            "source": source,
             "resin": data.get("current_resin"),
             "max_resin": data.get("max_resin"),
             "resin_recovery_sec": self._parse_resin_sec(
                 data.get("resin_recovery_time"),
                 data.get("current_resin"), data.get("max_resin")),
             "commission": {
-                "finished": daily.get("finished_task_num"),
-                "total": daily.get("total_task_num"),
-                "extra_reward": bool(daily.get("is_extra_task_reward_received", False)),
+                "finished": daily.get("finished_task_num",
+                                      data.get("finished_task_num")),
+                "total": daily.get("total_task_num",
+                                   data.get("total_task_num")),
+                "extra_reward": bool(daily.get(
+                    "is_extra_task_reward_received",
+                    data.get("is_extra_task_reward_received", False))),
             },
             "home_coin": {
                 "current": data.get("current_home_coin"),
                 "max": data.get("max_home_coin"),
             },
-            "transformer": {
+            "transformer": (None if not isinstance(tf_raw, dict) else {
                 "obtained": bool(tf.get("obtained")),
                 "ready": tf_ready,
                 "recovery": tf_remain,
-            },
+            }),
             "expedition": {
                 "current": data.get("current_expedition_num"),
                 "max": data.get("max_expedition_num"),
                 "finished": exp_finished,
                 "remain_sec": exp_remain_sec,
+                # 逐个派遣明细：接口只回头像与状态（小组件接口不含剩余时间）
+                "items": [
+                    {"icon": e.get("avatar_side_icon") or "",
+                     "status": e.get("status") or "",
+                     "remain_sec": e.get("remained_time")
+                     if isinstance(e.get("remained_time"), (int, float)) else None}
+                    for e in expeditions
+                ],
             },
             # 励行修远：progress_* 为本周任务进度，period_progress_* 为整期进度
             "week_active": {
@@ -980,7 +1056,10 @@ def classify_note(note: dict) -> dict:
 
     tf = note.get("transformer") or {}
     tf_ready = bool(tf.get("ready"))
-    if tf_ready:
+    if note.get("transformer") is None:
+        # 小组件便签接口不返回这一段，不能报成「未获得」
+        tf_desc = "参质变仪（接口未提供）"
+    elif tf_ready:
         tf_desc = "参质变仪可用"
     elif tf.get("obtained"):
         tf_desc = f"参质变仪恢复中 {tf.get('recovery', '')}"

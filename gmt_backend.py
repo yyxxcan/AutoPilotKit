@@ -2456,6 +2456,7 @@ class NotesWorker(BaseWorker):
 
     if _HAS_QT:
         resin_updated = Signal(dict)
+        note_updated = Signal(list)
 
     def __init__(self, parent=None):
         if _HAS_QT:
@@ -2464,6 +2465,7 @@ class NotesWorker(BaseWorker):
             super().__init__()
         self._stop_event = threading.Event()
         self._resin_fired = set()
+        self.last_snapshot = []
 
     def stop(self):
         self._stop_event.set()
@@ -2546,7 +2548,35 @@ class NotesWorker(BaseWorker):
             done += 1
         if resin_map and _HAS_QT and getattr(self, "resin_updated", None) is not None:
             self.resin_updated.emit(resin_map)
+        self._publish_snapshot(results, classify_note)
         self.emit_progress(done, len(results), "本轮结束")
+
+    def _publish_snapshot(self, results, classify_note):
+        """把本轮全部账号的便签结果打包成快照发给界面（便签页使用）。
+
+        只在内存里传递，不落盘；失败账号也带上，页面才能显示错误态。
+        倒计时由页面按 ts 自行推算，不额外请求接口。
+        """
+        snap = []
+        ts = time.time()
+        for r in results:
+            item = {"ltuid": r.get("ltuid"),
+                    "name": r.get("name") or r.get("ltuid") or "?",
+                    "ok": bool(r.get("ok") and r.get("note")),
+                    "ts": ts}
+            if item["ok"]:
+                try:
+                    item["note"] = r["note"]
+                    item["cls"] = classify_note(r["note"])
+                except Exception as e:
+                    item["ok"] = False
+                    item["error"] = "数据解析失败：{}".format(e)
+            else:
+                item["error"] = r.get("error") or "空数据"
+            snap.append(item)
+        self.last_snapshot = snap
+        if _HAS_QT and getattr(self, "note_updated", None) is not None:
+            self.note_updated.emit(snap)
 
     def _start_bettergi_for(self, cfg, name, ltuid):
         """树脂达阈值时按该账号一条龙配置自动启动 BetterGI。"""

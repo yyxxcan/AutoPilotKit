@@ -138,18 +138,9 @@ def _atomic_write_json(name, obj):
     os.replace(tmp, path)
 
 
-def _save_snapshot_cache(snap):
-    """把最新一份便签数据落盘：下次开页面先用它渲染，不用等接口。"""
-    try:
-        _atomic_write_json("notes_snapshot.json",
-                           {"saved_at": time.time(), "items": list(snap or [])})
-    except Exception:
-        pass
-
-
-def _load_snapshot_cache():
-    """读本地缓存。文件损坏时留一份 .bad 现场再返回空，不静默丢数据。"""
-    path = _cache_file("notes_snapshot.json")
+def _read_cache_file(name):
+    """读一个缓存文件；损坏时改名留档并当作空，避免把坏文件当好数据用。"""
+    path = _cache_file(name)
     try:
         with open(path, "r", encoding="utf-8") as f:
             obj = json.load(f)
@@ -162,9 +153,60 @@ def _load_snapshot_cache():
             pass
         return []
     items = obj.get("items") if isinstance(obj, dict) else obj
-    if isinstance(items, list):
-        return items
-    return []
+    if not isinstance(items, list):
+        return []
+    return [d for d in items if isinstance(d, dict)]
+
+
+def _merge_for_cache(old_items, new_items):
+    """落盘前合并：本次失败的账号不要冲掉上一次成功的数据。
+
+    主程序启动会先跑一轮便签，这轮撞上 1034 或断网时若直接覆盖缓存，
+    上次拿到的真实数据就没了，重启后一片空白。磁盘只保留"最后一次拿到的真实数据"。
+    """
+    old_map = {}
+    for d in (old_items or []):
+        if d.get("ok"):
+            old_map[str(d.get("ltuid"))] = d
+    out = []
+    for d in (new_items or []):
+        if not d.get("ok"):
+            prev = old_map.get(str(d.get("ltuid")))
+            if prev is not None:
+                out.append(prev)
+                continue
+        out.append(d)
+    return out
+
+
+def _save_snapshot_cache(snap):
+    """把最新一份便签数据落盘：下次开页面先用它渲染，不用等接口。"""
+    items = [d for d in (snap or []) if isinstance(d, dict)]
+    if not items:
+        return
+    merged = _merge_for_cache(_read_cache_file("notes_snapshot.json"), items)
+    if not any(d.get("ok") for d in merged):
+        # 一条成功都没有：不覆盖，保住上一次的真实数据
+        return
+    try:
+        _atomic_write_json("notes_snapshot.json",
+                           {"saved_at": time.time(), "items": merged})
+        good = [d for d in merged if d.get("ok")]
+        _atomic_write_json("notes_snapshot.lastgood.json",
+                           {"saved_at": time.time(), "items": good})
+    except Exception:
+        pass
+
+
+def _load_snapshot_cache():
+    """优先读主缓存；主缓存里一条成功数据都没有时，回退到最后一次成功的兜底文件。"""
+    main = _read_cache_file("notes_snapshot.json")
+    if any(d.get("ok") for d in main):
+        return main
+    last = _read_cache_file("notes_snapshot.lastgood.json")
+    if any(d.get("ok") for d in last):
+        return last
+    return main
 
 
 def _exp_base_load():
@@ -1358,13 +1400,16 @@ class NotesPage(QWidget):
 
     def set_snapshot(self, snap):
         """主窗口 NotesWorker.note_updated 推过来的整轮结果。"""
-        try:
-            self._data = list(snap or [])
-        except Exception:
-            self._data = []
-        if self._data:
-            _save_snapshot_cache(self._data)
-            _exp_base_save()
+        incoming = [d for d in list(snap or []) if isinstance(d, dict)]
+        if not incoming:
+            # 空推送不当作"清空"：继续显示本地缓存，别把已有内容抹掉
+            self._busy = False
+            self._btn.set_enabled(True)
+            self._render()
+            return
+        self._data = incoming
+        _save_snapshot_cache(self._data)
+        _exp_base_save()
         self._busy = False
         self._btn.set_enabled(True)
         self._render()

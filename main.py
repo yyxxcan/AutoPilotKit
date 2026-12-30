@@ -18682,6 +18682,12 @@ class MainWindow(QMainWindow):
                 w.note_updated.connect(self._notes_page.set_snapshot)
             except Exception:
                 pass
+        # dailyNote 被 1034 拦住时由便签页弹人机验证窗
+        if hasattr(w, "verify_needed") and getattr(self, "_notes_page", None) is not None:
+            try:
+                w.verify_needed.connect(self._notes_page.on_verify_needed)
+            except Exception:
+                pass
         w.start()
 
     def _on_notes_resin(self, resin_map):

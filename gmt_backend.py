@@ -2457,6 +2457,8 @@ class NotesWorker(BaseWorker):
     if _HAS_QT:
         resin_updated = Signal(dict)
         note_updated = Signal(list)
+        # 需要人工过极验时抛出（[{ltuid, name}]），由界面弹验证窗口
+        verify_needed = Signal(list)
 
     def __init__(self, parent=None):
         if _HAS_QT:
@@ -2466,9 +2468,21 @@ class NotesWorker(BaseWorker):
         self._stop_event = threading.Event()
         self._resin_fired = set()
         self.last_snapshot = []
+        self._verify_prompt_at = {}
 
     def stop(self):
         self._stop_event.set()
+
+    def set_challenge(self, ltuid, challenge):
+        """人机验证通过后写回凭证，下一轮 dailyNote 就会带上。"""
+        try:
+            from mihoyo_notes import save_daily_note_challenge
+            save_daily_note_challenge(_DATA_DIR, ltuid, challenge)
+            self._verify_prompt_at.pop(ltuid, None)
+            return True
+        except Exception as e:                              # noqa: BLE001
+            self.emit_log("err", f"[便签] 保存验证凭证失败：{e}")
+            return False
 
     def run(self):
         try:
@@ -2495,6 +2509,21 @@ class NotesWorker(BaseWorker):
         action = notes.get("resin_action") or "prompt"
         poller = NotesPoller(_DATA_DIR)
         results = poller.fetch_all()
+        # 1034：dailyNote 被拦住，需要人工过极验才能拿到派遣/质变仪时间。
+        # 同一账号 30 分钟内只提示一次，避免每轮都弹。
+        pend = getattr(poller, "pending_verify", None) or {}
+        if pend:
+            now = time.time()
+            todo = []
+            for r in results:
+                lt = r.get("ltuid")
+                if lt in pend and now - self._verify_prompt_at.get(lt, 0) > 1800:
+                    self._verify_prompt_at[lt] = now
+                    todo.append({"ltuid": lt, "name": r.get("name") or str(lt)})
+            if todo and getattr(self, "verify_needed", None) is not None:
+                self.emit_log("warn",
+                              "[便签] 米游社要求人机验证，验证后即可显示派遣与质变仪时间")
+                self.verify_needed.emit(todo)
         resin_map = {}
         self.emit_progress(0, len(results), "便签检测")
         done = 0

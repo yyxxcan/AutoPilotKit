@@ -14,6 +14,7 @@
 import hashlib
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -120,28 +121,49 @@ def _cache_file(name):
     return os.path.join(_data_dir(), "cache", name)
 
 
+def _atomic_write_json(name, obj):
+    """原子写：先写 .tmp 再替换，写到一半崩掉也不会把已有缓存弄坏。"""
+    path = _cache_file(name)
+    d = os.path.dirname(path)
+    if not os.path.isdir(d):
+        os.makedirs(d)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False)
+        f.flush()
+        try:
+            os.fsync(f.fileno())
+        except Exception:
+            pass
+    os.replace(tmp, path)
+
+
 def _save_snapshot_cache(snap):
     """把最新一份便签数据落盘：下次开页面先用它渲染，不用等接口。"""
     try:
-        d = os.path.dirname(_cache_file("notes_snapshot.json"))
-        if not os.path.isdir(d):
-            os.makedirs(d)
-        obj = {"saved_at": time.time(), "items": list(snap or [])}
-        with open(_cache_file("notes_snapshot.json"), "w", encoding="utf-8") as f:
-            json.dump(obj, f, ensure_ascii=False)
+        _atomic_write_json("notes_snapshot.json",
+                           {"saved_at": time.time(), "items": list(snap or [])})
     except Exception:
         pass
 
 
 def _load_snapshot_cache():
+    """读本地缓存。文件损坏时留一份 .bad 现场再返回空，不静默丢数据。"""
+    path = _cache_file("notes_snapshot.json")
     try:
-        with open(_cache_file("notes_snapshot.json"), "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8") as f:
             obj = json.load(f)
-        items = obj.get("items") if isinstance(obj, dict) else None
-        if isinstance(items, list):
-            return items
+    except FileNotFoundError:
+        return []
     except Exception:
-        pass
+        try:
+            os.replace(path, "{}.bad.{}".format(path, int(time.time())))
+        except Exception:
+            pass
+        return []
+    items = obj.get("items") if isinstance(obj, dict) else obj
+    if isinstance(items, list):
+        return items
     return []
 
 
@@ -164,12 +186,8 @@ def _exp_base_load():
 
 def _exp_base_save():
     try:
-        d = os.path.dirname(_cache_file("exp_base.json"))
-        if not os.path.isdir(d):
-            os.makedirs(d)
-        with open(_cache_file("exp_base.json"), "w", encoding="utf-8") as f:
-            json.dump({k: [float(x) for x in v] for k, v in _EXP_BASE.items()},
-                      f, ensure_ascii=False)
+        _atomic_write_json("exp_base.json",
+                           {k: [float(x) for x in v] for k, v in _EXP_BASE.items()})
     except Exception:
         pass
 
@@ -198,13 +216,18 @@ def _data_dir() -> str:
 _ASSETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
 _PIX = {}
 
-# (键, 行标题, 图标文件)
+# (键, 行标题, 图标文件, 是否按主题着色)
 _METRICS = [
-    ("resin", "原粹树脂", "resin.png"),
-    ("daily", "每日委托", "commission.png"),
-    ("coin", "洞天宝钱", "home_coin.png"),
-    ("expedition", "探索派遣", "list.png"),
-    ("transformer", "参量质变仪", "transformer.png"),
+    ("resin", "原粹树脂", "resin.png", False),
+    ("daily", "每日委托", "commission.png", False),
+    ("coin", "洞天宝钱", "home_coin.png", False),
+    ("expedition", "探索派遣", "list.png", False),
+    ("transformer", "参量质变仪", "transformer.png", False),
+    # 值得铭记的强敌 = 周本（征讨领域）领奖次数；素材是白色单色，必须跟随主题着色
+    ("boss", "值得铭记的强敌", "resin_discount.png", True),
+    # 励行修远：本周与本期各占一行整行进度块，块大小与其他项完全一致
+    ("wa_week", "励行修远 · 本周", "task.png", True),
+    ("wa_period", "励行修远 · 本期", "task.png", True),
 ]
 
 
@@ -214,6 +237,29 @@ def _pix(name):
         return _PIX[name]
     pm = QPixmap(os.path.join(_ASSETS, name))
     _PIX[name] = pm
+    return pm
+
+
+_PIX_TINT = {}
+
+
+def _tinted_pix(name, color):
+    """把单色素材染成指定颜色：白色图标在浅色主题下本来等于隐形。"""
+    src = _pix(name)
+    if src.isNull():
+        return src
+    key = (name, color.name())
+    pm = _PIX_TINT.get(key)
+    if pm is not None:
+        return pm
+    pm = QPixmap(src.size())
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.drawPixmap(0, 0, src)
+    p.setCompositionMode(QPainter.CompositionMode_SourceIn)
+    p.fillRect(pm.rect(), color)
+    p.end()
+    _PIX_TINT[key] = pm
     return pm
 
 
@@ -232,12 +278,46 @@ def _remain_text(sec):
         return ""
     if s <= 0:
         return "即将"
-    h, m = s // 3600, (s % 3600) // 60
+    d, rem = s // 86400, s % 86400
+    if d:
+        # 参量质变仪冷却以「天」计，用小时写会变成一百多小时，不可读
+        return "{}天{}小时后".format(d, rem // 3600)
+    h, m = rem // 3600, (rem % 3600) // 60
     if h:
         return "{}小时{}分后".format(h, m)
     if m:
         return "{}分后".format(m)
     return "{}秒后".format(s)
+
+
+def _as_sec(v):
+    """把接口值转成秒数。可能是数字、数字字符串，也可能是旧缓存里的
+    「3天0时5分」格式化文本；转不出来就返回 None，绝不拿文本直接 float。"""
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        pass
+    m = re.fullmatch(r"\s*(?:(\d+)天)?(?:(\d+)时)?(?:(\d+)分)?(?:(\d+)秒)?\s*",
+                     str(v))
+    if not m or not any(m.groups()):
+        return None
+    d, h, mi, s = (int(x or 0) for x in m.groups())
+    return float(d * 86400 + h * 3600 + mi * 60 + s)
+
+
+def _as_int(v):
+    """整数安全转换：接口偶尔回字符串，转不出来返回 None。"""
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        try:
+            return int(float(v))
+        except (TypeError, ValueError):
+            return None
 
 
 def _exp_remain_text(sec):
@@ -273,13 +353,25 @@ def _ratio_fill(ratio):
 # 文字色阶：主题里的 C_HINT / C_TEXT_DIM 在小字号下偏灰，这里提一档保证可读
 # ---------------------------------------------------------------------------
 def _sub_fg(tok):
-    """副文案用色：暗色主题提亮，亮色主题加深。"""
-    return "#DCDCDC" if tok.get("_dark") else "#3A4150"
+    """副文案用色：暗色主题用纯白，亮色主题加深。"""
+    return "#FFFFFF" if tok.get("_dark") else "#3A4150"
 
 
 def _hint_fg(tok):
-    """最弱一级文字（刷新时间等），仍比主题 C_HINT 清楚一档。"""
-    return "#BFBFBF" if tok.get("_dark") else "#4E5665"
+    """最弱一级文字（刷新时间等）：暗色仍提亮到接近白，亮色加深一档。"""
+    return "#D9D9D9" if tok.get("_dark") else "#4E5665"
+
+
+def _track_bg(tok):
+    """进度轨道底色：与探索派遣角色位底板同色（C_DIS_BG），整体观感统一。"""
+    return tok.get("C_DIS_BG") or ("#444444" if tok.get("_dark") else "#F2F3F5")
+
+
+def _fill_alpha(tok, second=False):
+    """进度填充不透明度：亮色主题再加一点透明，蓝色不压过文字；深色保持原档。"""
+    if tok.get("_dark"):
+        return 55 if second else 115
+    return 55 if second else 100
 
 
 def _done_fg(tok):
@@ -447,21 +539,32 @@ class _FlowLayout(QLayout):
 # ---------------------------------------------------------------------------
 class _MetricRow(QWidget):
     HEIGHT = 52
+    HEIGHT_TALL = 74          # 带第三行（如每日委托里的历练点）时加高一行
 
-    def __init__(self, icon_name, title, parent=None):
+    def __init__(self, icon_name, title, parent=None, tint=False):
         super().__init__(parent)
         self._icon_name = icon_name
         self._title = title
+        self._tint = bool(tint)
         self._value = "—"
         self._sub = ""
+        self._sub2 = ""
         self._ratio = None
+        self._ratio2 = None
         self.setFixedHeight(self.HEIGHT)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
-    def set_data(self, value, sub="", ratio=None):
+    def set_data(self, value, sub="", ratio=None, ratio2=None, sub2=""):
+        """ratio 为主进度（实色），ratio2 为次级进度（淡色铺底，画在主进度之下）。
+        sub2 为第三行小字（如历练点），有内容时整块加高一行。"""
         self._value = value if value else "—"
         self._sub = sub or ""
+        self._sub2 = sub2 or ""
         self._ratio = _ratio_fill(ratio) if ratio is not None else None
+        self._ratio2 = _ratio_fill(ratio2) if ratio2 is not None else None
+        want = self.HEIGHT_TALL if self._sub2 else self.HEIGHT
+        if self.height() != want:
+            self.setFixedHeight(want)
         self.update()
 
     def paintEvent(self, _e):
@@ -473,18 +576,28 @@ class _MetricRow(QWidget):
 
         # 背景进度条（铺满整行，圆角）
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor(tok["C_ITEM_H"]))
+        p.setBrush(QColor(_track_bg(tok)))
         p.drawRoundedRect(QRectF(r), 6, 6)
+        if self._ratio2:
+            fill = QRectF(r)
+            fill.setWidth(max(6.0, r.width() * self._ratio2))
+            c2 = QColor(_done_fg(tok) if self._ratio2 >= 1.0 else tok["C_EDIT"])
+            c2.setAlpha(_fill_alpha(tok, True))
+            p.setBrush(c2)
+            p.drawRoundedRect(fill, 6, 6)
         if self._ratio:
             fill = QRectF(r)
             fill.setWidth(max(6.0, r.width() * self._ratio))
             c = QColor(tok["C_EDIT"])
-            c.setAlpha(115)
+            c.setAlpha(_fill_alpha(tok))
             p.setBrush(c)
             p.drawRoundedRect(fill, 6, 6)
 
         # 图标
-        pm = _pix(self._icon_name)
+        if self._tint:
+            pm = _tinted_pix(self._icon_name, QColor(_sub_fg(tok)))
+        else:
+            pm = _pix(self._icon_name)
         icon_rect = QRect(r.x() + 9, r.y() + (r.height() - 28) // 2, 28, 28)
         if not pm.isNull():
             p.drawPixmap(icon_rect, pm)
@@ -517,6 +630,16 @@ class _MetricRow(QWidget):
             p.setPen(QPen(QColor(_sub_fg(tok))))
             p.drawText(QRect(tx, r.y() + 27, r.width() - tx - 12, 18),
                        Qt.AlignLeft | Qt.AlignVCenter, self._sub)
+
+        # 第三行（历练点等次级信息）
+        if self._sub2:
+            f4 = self.font()
+            f4.setPixelSize(12)
+            f4.setBold(False)
+            p.setFont(f4)
+            p.setPen(QPen(QColor(_hint_fg(tok))))
+            p.drawText(QRect(tx, r.y() + 47, r.width() - tx - 12, 18),
+                       Qt.AlignLeft | Qt.AlignVCenter, self._sub2)
         p.end()
 
 
@@ -671,8 +794,8 @@ class _ExpStrip(QWidget):
 # ---------------------------------------------------------------------------
 # 账号卡片
 # ---------------------------------------------------------------------------
-# 卡片底部信息区高度（励行修远一行 + 周本减免/刷新时间一行）
-INFO_H = 46
+# 卡片底部信息区高度（只剩刷新时间一行；历练点已并入每日委托块）
+INFO_H = 24
 
 
 class _NoteCard(QWidget):
@@ -682,6 +805,7 @@ class _NoteCard(QWidget):
         self._uid = ""
         self._info1 = ""
         self._info2 = ""
+        self._info3 = ""
         self._err = ""
         self._wa = None
 
@@ -695,8 +819,8 @@ class _NoteCard(QWidget):
 
         self.rows = {}
         self._exp = _ExpStrip(self)
-        for key, title, icon in _METRICS:
-            row = _MetricRow(icon, title, self)
+        for key, title, icon, tint in _METRICS:
+            row = _MetricRow(icon, title, self, tint=tint)
             lay.addWidget(row)
             self.rows[key] = row
             if key == "expedition":
@@ -707,7 +831,31 @@ class _NoteCard(QWidget):
         self._info_gap.setFixedHeight(INFO_H)
         lay.addWidget(self._info_gap)
 
+
+        # 单账号刷新按钮：右上角，只画刷新图标，跟着卡片宽度走
+        self._ltuid = ""
+        self._refresh_cb = None
+        self._btn = _FlatButton("", self, 26, 22, icon="refresh.png",
+                                icon_size=13)
+        self._btn.clicked.connect(self._on_refresh_clicked)
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        try:
+            self._btn.move(self.width() - self._btn.width() - 10, 12)
+            self._btn.raise_()
+        except Exception:                                   # noqa: BLE001
+            pass
+
+    def set_refresh_cb(self, fn):
+        self._refresh_cb = fn
+
+    def _on_refresh_clicked(self):
+        if self._refresh_cb is None:
+            return
+        self._btn.set_enabled(False)
+        self._refresh_cb(self._ltuid)
 
     def sizeHint(self):
         # 交给布局自己算，避免手工公式与实际间距对不上导致底部信息被裁
@@ -720,11 +868,13 @@ class _NoteCard(QWidget):
     def set_item(self, item, now=None):
         now = time.time() if now is None else now
         self._name = item.get("name") or "?"
+        self._ltuid = str(item.get("ltuid") or "")
         self._err = ""
         if not item.get("ok"):
             self._uid = ""
             self._info1 = ""
             self._info2 = ""
+            self._info3 = ""
             self._wa = None
             self._err = item.get("error") or "拉取失败"
             self._exp.setVisible(False)
@@ -773,27 +923,24 @@ class _NoteCard(QWidget):
         else:
             self.rows["resin"].set_data("—", "未获取到体力数据", None)
 
-        # 2 每日委托（历练点进度 + 奖励领取状态，对齐胡桃便签：x/4 + 额外奖励状态）
+        # 2 每日委托：委托进度 + 历练点（历练点并入本块第三行，不再单独占底部一行）
         daily = note.get("commission") or {}
         fin, tot = daily.get("finished") or 0, daily.get("total") or 0
+        stored_v = _as_sec(daily.get("stored"))
+        stored_txt = ("历练点  {:.1f}".format(stored_v) if stored_v is not None
+                      else "历练点  —")
         if tot:
             if cls.get("daily_done") or daily.get("extra_reward"):
-                sub = "历练点 · 奖励已领"
+                sub = "奖励已领取"
             elif int(fin) >= int(tot):
-                sub = "历练点已满 · 待领奖"
+                sub = "已完成，待领奖"
             else:
-                sub = "历练点 · 还差 {} 个".format(int(tot) - int(fin))
-            stored = daily.get("stored")
-            try:
-                stored_v = float(stored or 0)
-            except (TypeError, ValueError):
-                stored_v = 0.0
-            if stored_v > 0:
-                sub += " · 储备 {:.0f}".format(stored_v)
+                sub = "还差 {} 个".format(int(tot) - int(fin))
             self.rows["daily"].set_data("{}/{}".format(int(fin), int(tot)), sub,
-                                        float(fin) / float(tot))
+                                        float(fin) / float(tot), sub2=stored_txt)
         else:
-            self.rows["daily"].set_data("—", "未获取到委托数据", None)
+            self.rows["daily"].set_data("—", "未获取到委托数据", None,
+                                        sub2=stored_txt)
 
         # 3 洞天宝钱
         coin = note.get("home_coin") or {}
@@ -841,50 +988,72 @@ class _NoteCard(QWidget):
             # 小组件便签接口不返回这一项，如实说明，不能报成「未获得」
             self.rows["transformer"].set_data("—", "当前便签接口不提供该项", None)
         else:
-            rec = tf.get("recovery")
+            rec = _as_sec(tf.get("recovery"))
             if tf.get("ready"):
                 self.rows["transformer"].set_data("可用", "本周可放置一次", 1.0)
             elif tf.get("obtained") and rec is not None:
-                left = float(rec) - elapsed
+                left = rec - elapsed
                 ratio = 1.0 - (left / 604800.0 if left > 0 else 1.0)
                 self.rows["transformer"].set_data("冷却中", "{}可用".format(_remain_text(left)), ratio)
+            elif tf.get("obtained"):
+                # 旧缓存里 recovery 存过格式化文本，转不出秒数就原样展示，不做倒计时
+                self.rows["transformer"].set_data(
+                    "冷却中", "{}可用".format(tf.get("recovery_text") or "—"), None)
             else:
                 self.rows["transformer"].set_data("未获得", "该账号还没有参量质变仪", 0.0)
 
-        # 底部信息区：励行修远单独一行，周本减免与刷新时间另起一行
+        # 6 值得铭记的强敌（周本/征讨领域）：本周剩余领奖次数 / 每周上限
+        rd_raw = note.get("resin_discount")
+        rdl_raw = note.get("resin_discount_limit")
+        rd_v = _as_int(rd_raw)
+        lim_v = _as_int(rdl_raw)
+        if rd_v is None:
+            self.rows["boss"].set_data("—", "当前便签接口不提供该项", None)
+        elif lim_v:
+            used = max(0, min(lim_v, lim_v - rd_v))
+            sub = "本周奖励已领完" if rd_v <= 0 else "本周还可领 {} 次".format(rd_v)
+            # 数值和进度条同一语义：已领次数 / 每周上限
+            self.rows["boss"].set_data("{}/{}".format(used, lim_v), sub,
+                                       float(used) / float(lim_v))
+        else:
+            # 旧缓存没有上限字段：只报剩余，不编造上限
+            sub = "本周奖励已领完" if rd_v <= 0 else "本周还可领 {} 次".format(rd_v)
+            self.rows["boss"].set_data("剩 {}".format(rd_v), sub, None)
+
+        # 7-8 励行修远：本周 / 本期 各一行整行进度块
         wa = note.get("week_active") or {}
         self._wa = None
         if wa and wa.get("unlocked") and wa.get("total"):
             try:
-                self._wa = (int(wa.get("current") or 0), int(wa.get("total") or 0))
-            except Exception:
+                self._wa = (int(wa.get("current") or 0), int(wa.get("total") or 0),
+                            int(wa.get("period_current") or 0),
+                            int(wa.get("period_total") or 0))
+            except (TypeError, ValueError):
                 self._wa = None
-        if not wa:
-            self._info1 = "励行修远  —"
-        elif not wa.get("unlocked"):
-            if wa.get("total"):
-                self._info1 = "励行修远  本周 {}/{}（未解锁）".format(
-                    wa.get("current") or 0, wa.get("total") or 0)
-            else:
-                self._info1 = "励行修远  未解锁"
-        else:
-            t1 = "励行修远  本周 {}/{}".format(wa.get("current") or 0,
-                                          wa.get("total") or 0)
-            pc = wa.get("period_current") or 0
-            pt = wa.get("period_total") or 0
+        if self._wa:
+            cur, tot, pc, pt = self._wa
+            self.rows["wa_week"].set_data(
+                "{}/{}".format(cur, tot), "每周任务",
+                (float(cur) / float(tot)) if tot else 0.0)
             if pt:
-                t1 += "  ·  本期 {}/{}".format(pc, pt)
-                if int(pc) >= int(pt):
-                    t1 += "（已完成）"
-            self._info1 = t1
-        parts = []
-        rd = cls.get("resin_discount")
-        if rd is not None:
-            parts.append("周本减免剩 {} 次".format(int(rd)) if int(rd) > 0
-                         else "周本减免已用完")
-        parts.append("刷新 {} · 每 {} 分钟".format(_fmt_ts(item.get("ts")),
-                                                self._poll_min))
-        self._info2 = "  ·  ".join([b for b in parts if b])
+                self.rows["wa_period"].set_data(
+                    "{}/{}".format(pc, pt),
+                    "本期已完成" if pc >= pt else "本期累计",
+                    float(pc) / float(pt))
+            else:
+                self.rows["wa_period"].set_data(
+                    "—", "当前便签接口不提供本期进度", None)
+        elif wa:
+            self.rows["wa_week"].set_data("—", "本周励行修远未解锁", None)
+            self.rows["wa_period"].set_data("—", "本周励行修远未解锁", None)
+        else:
+            self.rows["wa_week"].set_data("—", "当前便签接口不提供该项", None)
+            self.rows["wa_period"].set_data("—", "当前便签接口不提供该项", None)
+
+        # 底部仅剩刷新时间（历练点已并入每日委托块第三行）
+        self._info2 = ""
+        self._info3 = "刷新 {} · 每 {} 分钟".format(_fmt_ts(item.get("ts")),
+                                                  self._poll_min)
         self.update()
 
     def paintEvent(self, _e):
@@ -904,7 +1073,7 @@ class _NoteCard(QWidget):
         f.setBold(True)
         p.setFont(f)
         p.setPen(QPen(QColor(tok["C_TEXT"])))
-        name_rect = QRect(r.x() + 12, r.y() + 8, r.width() - 118, 22)
+        name_rect = QRect(r.x() + 12, r.y() + 8, r.width() - 176, 22)
         p.drawText(name_rect, Qt.AlignLeft | Qt.AlignVCenter,
                    p.fontMetrics().elidedText(self._name, Qt.ElideRight, name_rect.width()))
         if self._uid:
@@ -913,7 +1082,7 @@ class _NoteCard(QWidget):
             f2.setBold(False)
             p.setFont(f2)
             p.setPen(QPen(QColor(_hint_fg(tok))))
-            p.drawText(QRect(r.right() - 116, r.y() + 9, 104, 20),
+            p.drawText(QRect(r.right() - 166, r.y() + 9, 104, 20),
                        Qt.AlignRight | Qt.AlignVCenter, "UID " + self._uid)
 
         # 失败态
@@ -928,71 +1097,54 @@ class _NoteCard(QWidget):
             # 底部信息区按 info_gap 的实际位置对齐，不靠 magic number
             gbase = self._info_gap.y() if getattr(self, "_info_gap", None) else \
                 (r.bottom() - 40)
-            # 励行修远：标签 + 进度条 + 本周分数；未解锁或无数据时退回文字
-            if self._wa:
-                f4 = self.font()
-                f4.setPixelSize(13)
-                f4.setBold(False)
-                p.setFont(f4)
-                p.setPen(QPen(QColor(_sub_fg(tok))))
-                r1 = QRect(r.x() + 12, gbase + 1, r.width() - 24, 20)
-                fm4 = p.fontMetrics()
-                label = "励行修远"
-                lw = fm4.horizontalAdvance(label)
-                p.drawText(QRectF(r1.x(), r1.y(), lw + 4, r1.height()),
-                           Qt.AlignLeft | Qt.AlignVCenter, label)
-                score = "{}/{}".format(self._wa[0], self._wa[1])
-                sw = fm4.horizontalAdvance(score)
-                sx = r1.right() - sw
-                p.drawText(QRectF(sx, r1.y(), sw + 2, r1.height()),
-                           Qt.AlignRight | Qt.AlignVCenter, score)
-                bx = r1.x() + lw + 12
-                bw = max(24.0, sx - 12 - bx)
-                bar = QRectF(bx, r1.y() + r1.height() / 2.0 - 2.5, bw, 5)
-                p.setPen(Qt.NoPen)
-                p.setBrush(QColor(tok["C_LINE"]))
-                p.drawRoundedRect(bar, 2.5, 2.5)
-                tot = float(self._wa[1]) or 0.0
-                cur = float(self._wa[0]) or 0.0
-                ratio = min(1.0, max(0.0, cur / tot)) if tot > 0 else 0.0
-                if ratio > 0.01:
-                    fill = QRectF(bar.x(), bar.y(),
-                                  max(3.0, bar.width() * ratio), bar.height())
-                    p.setBrush(QColor(_done_fg(tok) if ratio >= 1.0 else tok["C_EDIT"]))
-                    p.drawRoundedRect(fill, 2.5, 2.5)
-            elif self._info1:
-                f4 = self.font()
-                f4.setPixelSize(13)
-                f4.setBold(False)
-                p.setFont(f4)
-                p.setPen(QPen(QColor(_sub_fg(tok))))
-                r1 = QRect(r.x() + 12, gbase + 1, r.width() - 24, 20)
-                p.drawText(r1, Qt.AlignLeft | Qt.AlignVCenter,
-                           p.fontMetrics().elidedText(self._info1, Qt.ElideRight,
-                                                      r1.width()))
-            # 周本减免 / 刷新时间
+            f5 = self.font()
+            f5.setPixelSize(12)
+            f5.setBold(False)
+            p.setFont(f5)
+            p.setPen(QPen(QColor(_hint_fg(tok))))
             if self._info2:
-                f5 = self.font()
-                f5.setPixelSize(12)
-                f5.setBold(False)
-                p.setFont(f5)
-                p.setPen(QPen(QColor(_hint_fg(tok))))
-                r2 = QRect(r.x() + 12, gbase + 23, r.width() - 24, 17)
+                r2 = QRect(r.x() + 12, gbase + 1, r.width() - 24, 17)
                 p.drawText(r2, Qt.AlignLeft | Qt.AlignVCenter,
                            p.fontMetrics().elidedText(self._info2, Qt.ElideRight,
                                                       r2.width()))
+            if self._info3:
+                r3 = QRect(r.x() + 12, gbase + 3 if not self._info2 else gbase + 23,
+                           r.width() - 24, 17)
+                p.drawText(r3, Qt.AlignLeft | Qt.AlignVCenter,
+                           p.fontMetrics().elidedText(self._info3, Qt.ElideRight,
+                                                      r3.width()))
         p.end()
 
 
 # ---------------------------------------------------------------------------
 # 自绘按钮
 # ---------------------------------------------------------------------------
+def _btn_bg(tok, state):
+    """按钮底色：暗色主题下卡片底色本身就偏暗，按钮用比卡片更浅的一档才看得出是按钮。"""
+    if tok.get("_dark"):
+        return {"normal": "#6B6B6B", "hover": "#7C7C7C", "down": "#8A8A8A"}[state]
+    return {"normal": tok.get("C_ITEM_H") or "#EDF0F4",
+            "hover": tok.get("C_BTN_H") or "#E7EAEE",
+            "down": tok.get("C_ACC") or "#FAFBFC"}[state]
+
+
+def _btn_fg(tok, disabled=False, active=False):
+    """按钮前景（文字与图标）：暗色主题用纯白，亮色保持原有深浅层级。"""
+    if disabled:
+        return tok.get("C_DIS_T") or "#9E9E9E"
+    if tok.get("_dark"):
+        return "#FFFFFF"
+    return (tok.get("C_TEXT") if active else tok.get("C_TEXT_DIM")) or "#303133"
+
+
 class _FlatButton(QWidget):
     clicked = Signal()
 
-    def __init__(self, text, parent=None, w=92, h=30):
+    def __init__(self, text, parent=None, w=92, h=30, icon="", icon_size=14):
         super().__init__(parent)
         self._text = text
+        self._icon = icon
+        self._icon_size = icon_size
         self._hover = False
         self._down = False
         self._enabled = True
@@ -1034,16 +1186,16 @@ class _FlatButton(QWidget):
         r = self.rect().adjusted(0, 0, -1, -1)
         if not self._enabled:
             bg = QColor(tok["C_DIS_BG"])
-            fg = QColor(tok["C_DIS_T"])
+            fg = QColor(_btn_fg(tok, disabled=True))
         elif self._down:
-            bg = QColor(tok["C_ACC"])
-            fg = QColor(tok["C_TEXT"])
+            bg = QColor(_btn_bg(tok, "down"))
+            fg = QColor(_btn_fg(tok, active=True))
         elif self._hover:
-            bg = QColor(tok["C_BTN_H"])
-            fg = QColor(tok["C_TEXT"])
+            bg = QColor(_btn_bg(tok, "hover"))
+            fg = QColor(_btn_fg(tok, active=True))
         else:
-            bg = QColor(tok["C_ITEM_H"])
-            fg = QColor(tok["C_TEXT_DIM"])
+            bg = QColor(_btn_bg(tok, "normal"))
+            fg = QColor(_btn_fg(tok))
         p.setPen(Qt.NoPen)
         p.setBrush(bg)
         p.drawRoundedRect(QRectF(r), 6, 6)
@@ -1051,7 +1203,24 @@ class _FlatButton(QWidget):
         f.setPixelSize(12)
         p.setFont(f)
         p.setPen(QPen(fg))
-        p.drawText(self.rect(), Qt.AlignCenter, self._text)
+        fm = p.fontMetrics()
+        tw = fm.horizontalAdvance(self._text) if self._text else 0
+        isz = 0
+        pm = QPixmap()
+        if self._icon:
+            # 图标按按钮前景色着色，深浅主题都能看清
+            pm = _tinted_pix(self._icon, fg)
+            if not pm.isNull():
+                isz = int(self._icon_size)
+        gap = 5 if (isz and tw) else 0
+        x = self.rect().x() + (self.rect().width() - (isz + gap + tw)) / 2.0
+        cy = self.rect().center().y() + 0.5
+        if isz:
+            p.drawPixmap(QRectF(x, cy - isz / 2.0, isz, isz).toRect(), pm)
+            x += isz + gap
+        if tw:
+            p.drawText(QRectF(x, self.rect().y(), tw + 2, self.rect().height()),
+                       Qt.AlignLeft | Qt.AlignVCenter, self._text)
         p.end()
 
 
@@ -1061,16 +1230,25 @@ class _FlatButton(QWidget):
 class _FetchWorker(QObject):
     done = Signal(list)
     failed = Signal(str)
+    verify_needed = Signal(list)
 
-    def __init__(self, data_dir):
+    def __init__(self, data_dir, only=None):
         super().__init__()
         self._data_dir = data_dir
+        self._only = only
 
     def run(self):
         try:
             from mihoyo_notes import NotesPoller, classify_note
             poller = NotesPoller(self._data_dir)
-            results = poller.fetch_all()
+            results = poller.fetch_all(only=self._only)
+            pend = getattr(poller, "pending_verify", None) or {}
+            if pend:
+                todo = [{"ltuid": r.get("ltuid"),
+                         "name": r.get("name") or str(r.get("ltuid"))}
+                        for r in results if r.get("ltuid") in pend]
+                if todo:
+                    self.verify_needed.emit(todo)
             ts = time.time()
             out = []
             for r in results:
@@ -1109,6 +1287,7 @@ class NotesPage(QWidget):
         self._notifier = None
         self._worker_ref = None
         self._auto_tried = False
+        self._only = None            # 非空时表示只刷新这些 ltuid
 
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 12, 14, 12)
@@ -1137,7 +1316,8 @@ class NotesPage(QWidget):
         except Exception:
             pass
 
-        self._btn = _FlatButton("刷新全部", self, 92, 30)
+        self._btn = _FlatButton("刷新全部", self, 92, 30, icon="refresh.png",
+                                icon_size=14)
         self._btn.clicked.connect(self._on_refresh_clicked)
         bar.addWidget(self._btn)
         root.addLayout(bar)
@@ -1154,7 +1334,7 @@ class NotesPage(QWidget):
         root.addWidget(self._scroll, 1)
 
         # 空态
-        self._empty = QLabel("尚未获取便签数据。切换本页会自动拉取一次，也可以点右上「刷新全部」。", self)
+        self._empty = QLabel("尚未获取便签数据。点右上「刷新全部」拉取一次，之后直接看本地缓存。", self)
         fe = self._empty.font()
         fe.setPixelSize(12)
         self._empty.setFont(fe)
@@ -1196,12 +1376,15 @@ class NotesPage(QWidget):
     def _apply_theme(self):
         tok = _tk()
         self._title.setStyleSheet("color: {};".format(tok["C_TEXT"]))
-        self._stat.setStyleSheet("color: {};".format(tok["C_HINT"]))
-        self._empty.setStyleSheet("color: {};".format(tok["C_HINT"]))
+        self._stat.setStyleSheet("color: {};".format(_hint_fg(tok)))
+        self._empty.setStyleSheet("color: {};".format(_hint_fg(tok)))
         self._scroll.viewport().setStyleSheet("background: transparent;")
         self._container.setStyleSheet("background: transparent;")
         for card in self._cards():
             card.update()
+            btn = getattr(card, "_btn", None)
+            if btn is not None:
+                btn.update()
         for row in self._rows():
             row.update()
         self._btn.update()
@@ -1240,6 +1423,7 @@ class NotesPage(QWidget):
         for item in self._data:
             card = _NoteCard(self._container)
             card.set_item(item, now)
+            card.set_refresh_cb(self._refresh_one)
             self._flow.addWidget(card)
 
         ok_n = sum(1 for d in self._data if d.get("ok"))
@@ -1255,11 +1439,26 @@ class NotesPage(QWidget):
         self._sync_height()
 
     def _sync_height(self):
+        """容器高度按可视宽度重算。
+
+        宽度取 viewport 扣掉 contentsMargins（overlay 滚动条给右缘留了槽位）；
+        用 container.width() 会滞后一拍，列数算错就会出现「滚到空白」或
+        「最后一行滚不出来」。顺带把滚轮步长设成一行卡片高度。
+        """
         try:
-            w = self._container.width()
+            vp = self._scroll.viewport()
+            m = vp.contentsMargins()
+            w = vp.width() - m.left() - m.right()
+            if w <= 10:
+                w = self._container.width()
             if w > 10:
                 self._container.setMinimumHeight(self._flow.heightForWidth(w))
-        except Exception:
+                cards = self._cards()
+                if cards:
+                    # 滚轮一格 = 3 * singleStep，取行高 1/3，一次滚一行
+                    self._scroll.verticalScrollBar().setSingleStep(
+                        max(40, (cards[0].sizeHint().height() + 12) // 3))
+        except Exception:                                   # noqa: BLE001
             pass
 
     def _tick(self):
@@ -1275,39 +1474,144 @@ class NotesPage(QWidget):
     def _on_refresh_clicked(self):
         self._request_refresh()
 
-    def _request_refresh(self):
+    def _refresh_one(self, ltuid):
+        """单账号刷新：只拉这一个账号，其它卡片保持原样。"""
+        ltuid = str(ltuid or "")
+        if self._busy or not ltuid:
+            return
+        name = ""
+        for d in self._data:
+            if str(d.get("ltuid") or "") == ltuid:
+                name = d.get("name") or ""
+                break
+        self._request_refresh(only=[ltuid], label=name)
+
+    def _request_refresh(self, only=None, label=""):
         if self._busy:
             return
         self._busy = True
+        self._only = [str(x) for x in only] if only else None
         self._btn.set_enabled(False)
-        self._stat.setText("正在刷新…")
-        worker = _FetchWorker(_data_dir())
+        for _card in self._cards():
+            _b = getattr(_card, "_btn", None)
+            if _b is not None:
+                _b.set_enabled(False)
+        self._stat.setText("正在刷新 {}…".format(label) if label else "正在刷新…")
+        worker = _FetchWorker(_data_dir(), only=self._only)
         self._worker_ref = worker
         worker.done.connect(self._on_fetch_done)
         worker.failed.connect(self._on_fetch_failed)
+        try:
+            worker.verify_needed.connect(self.on_verify_needed)
+        except Exception:                                   # noqa: BLE001
+            pass
         import threading
         threading.Thread(target=worker.run, daemon=True).start()
+
+    def on_verify_needed(self, todo):
+        """米游社要求人机验证：逐个弹窗，验完写回凭证并重新拉取。
+
+        dailyNote 被 1034 拦住时派遣剩余时间、参量质变仪冷却都拿不到，
+        过一次极验就能恢复；凭证按账号落盘复用，过期再弹。
+        """
+        todo = list(todo or [])
+        if not todo:
+            return
+        try:
+            import geetest_verify as gv
+        except Exception as exc:                            # noqa: BLE001
+            self._stat.setText("缺少验证组件：{}".format(exc))
+            return
+        try:
+            from mihoyo_notes import NotesPoller, save_daily_note_challenge
+        except Exception:                                   # noqa: BLE001
+            return
+        poller = NotesPoller(_data_dir())
+        accounts = {str(a["ltuid"]): a for a in poller.list_accounts()}
+        passed = 0
+        for item in todo:
+            lt = str(item.get("ltuid") or "")
+            acc = accounts.get(lt)
+            if not acc:
+                continue
+            name = item.get("name") or acc.get("name") or lt
+            try:
+                challenge = gv.verify_with_dialog(
+                    poller, acc["cookies"], self, name, theme=self._verify_theme())
+            except Exception as exc:                        # noqa: BLE001
+                self._stat.setText("{} 验证未完成：{}".format(name, exc))
+                continue
+            if challenge:
+                save_daily_note_challenge(_data_dir(), lt, challenge)
+                passed += 1
+        self._busy = False
+        if passed:
+            self._stat.setText("验证通过 {} 个账号，重新拉取中…".format(passed))
+            from PySide6.QtCore import QTimer
+            QTimer.singleShot(0, self._request_refresh)
+
+    def _verify_theme(self):
+        """验证窗跟随主程序主题：深色主题不要弹白底。"""
+        tok = _tk()
+        dark = bool(tok.get("_dark"))
+        return {
+            "bg": tok.get("C_MAIN") or ("#3B3B3B" if dark else "#FFFFFF"),
+            "fg": _sub_fg(tok),
+        }
 
     def _on_fetch_done(self, snap):
         self._worker_ref = None
         self._busy = False
         self._btn.set_enabled(True)
-        self._data = list(snap or [])
+        snap = list(snap or [])
+        only_set = set(self._only) if self._only else None
+        if only_set:
+            # 单账号刷新：只替换该账号那一条，卡片顺序保持不变
+            only = only_set
+            new_map = {str(d.get("ltuid")): d for d in snap}
+            merged, used = [], set()
+            for d in self._data:
+                k = str(d.get("ltuid"))
+                if k in only and k in new_map:
+                    merged.append(new_map[k])
+                    used.add(k)
+                else:
+                    merged.append(d)
+            for d in snap:
+                if str(d.get("ltuid")) not in used:
+                    merged.append(d)
+            self._data = merged
+        else:
+            self._data = snap
+        self._only = None
         if self._data:
             _save_snapshot_cache(self._data)
             _exp_base_save()
         self._render()
         if self._notifier is not None:
             try:
-                ok_n = sum(1 for d in self._data if d.get("ok"))
-                self._notifier("[便签] 已刷新 {} 个账号，{} 个正常".format(len(self._data), ok_n))
+                if only_set:
+                    one = [d for d in self._data if str(d.get("ltuid")) in only_set]
+                    ok1 = sum(1 for d in one if d.get("ok"))
+                    self._notifier("[便签] {} 刷新{}".format(
+                        (one[0].get("name") or "该账号") if one else "该账号",
+                        "成功" if ok1 else "未拿到数据"))
+                else:
+                    ok_n = sum(1 for d in self._data if d.get("ok"))
+                    self._notifier("[便签] 已刷新 {} 个账号，{} 个正常".format(
+                        len(self._data), ok_n))
             except Exception:
                 pass
 
     def _on_fetch_failed(self, err):
         self._worker_ref = None
         self._busy = False
+        self._only = None
         self._btn.set_enabled(True)
+        for _card in self._cards():
+            _b = getattr(_card, "_btn", None)
+            if _b is not None:
+                _b.set_enabled(True)
         self._stat.setText("刷新失败：{}".format(err))
         if self._notifier is not None:
             try:
@@ -1327,19 +1631,10 @@ class NotesPage(QWidget):
 
     def showEvent(self, e):
         super().showEvent(e)
-        # 有本地缓存就先显示，只有「没数据」或「缓存太旧」才后台补一次；只自动一次
-        if self._auto_tried or self._busy:
-            return
+        # 切到便签页只渲染本地缓存，不自动请求接口；拉取时机由用户点「刷新全部」决定
         self._auto_tried = True
-        newest = 0.0
-        for d in self._data:
-            try:
-                newest = max(newest, float(d.get("ts") or 0))
-            except Exception:
-                pass
-        stale = (time.time() - newest) > 300 if newest else True
-        if not self._data or stale:
-            self._request_refresh()
+        # 首次显示时窗口宽度才算定，补一次高度同步，避免滚动范围按旧宽度算
+        QTimer.singleShot(0, self._sync_height)
 
     def resizeEvent(self, e):
         super().resizeEvent(e)

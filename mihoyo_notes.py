@@ -597,6 +597,49 @@ def sync_cookies_from_hutao(cookies: dict, data_dir: str = "") -> dict:
 
 
 # ---------------- 账号存储 ----------------
+def _challenge_file(data_dir: str) -> str:
+    return os.path.join(data_dir, "cache", "daily_note_challenge.json")
+
+
+def load_daily_note_challenges(data_dir: str) -> dict:
+    """读本地缓存的 x-rpc-challenge（按 ltuid）。"""
+    path = _challenge_file(data_dir)
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:                                       # noqa: BLE001
+        return {}
+
+
+def save_daily_note_challenge(data_dir: str, ltuid: str, challenge: str) -> None:
+    """记住某账号的 x-rpc-challenge，供后续 dailyNote 请求复用。"""
+    if not ltuid or not challenge:
+        return
+    data = load_daily_note_challenges(data_dir)
+    data[str(ltuid)] = str(challenge)
+    path = _challenge_file(data_dir)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+    except Exception:                                       # noqa: BLE001
+        pass
+
+
+def drop_daily_note_challenge(data_dir: str, ltuid: str) -> None:
+    """challenge 失效时清掉，避免一直拿过期值重试。"""
+    data = load_daily_note_challenges(data_dir)
+    if str(ltuid) in data:
+        data.pop(str(ltuid), None)
+        path = _challenge_file(data_dir)
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=1)
+        except Exception:                                   # noqa: BLE001
+            pass
+
+
 class NotesPoller:
     """便签检测轮询器：管理便签账号 Cookie，逐账号拉取便签并隔离失败。
 
@@ -606,6 +649,19 @@ class NotesPoller:
     def __init__(self, data_dir: str):
         self.accounts_dir = os.path.join(data_dir, "accounts")
         os.makedirs(self.accounts_dir, exist_ok=True)
+        self.data_dir = data_dir
+        # 人机验证通过后拿到的 x-rpc-challenge（按 ltuid，落盘复用）
+        self.challenges = load_daily_note_challenges(data_dir)
+        # 本轮因 1034 未验证的账号，界面据此决定是否弹验证窗
+        self.pending_verify = {}
+
+    def remember_challenge(self, ltuid: str, challenge: str) -> None:
+        self.challenges[str(ltuid)] = str(challenge)
+        save_daily_note_challenge(self.data_dir, ltuid, challenge)
+
+    def forget_challenge(self, ltuid: str) -> None:
+        self.challenges.pop(str(ltuid), None)
+        drop_daily_note_challenge(self.data_dir, ltuid)
 
     def _fp_file(self, ltuid: str) -> str:
         return os.path.join(self.accounts_dir, f".fp_{ltuid}.json")
@@ -712,7 +768,7 @@ class NotesPoller:
         except Exception:                                # noqa: BLE001
             pass
 
-    def _request_daily_note(self, cookies: dict):
+    def _request_daily_note(self, cookies: dict, challenge: str = ""):
         """发一次便签请求，返回 (原始响应 JSON, 请求用的 uid)。"""
         ltuid = str(cookies.get("ltuid_v2") or cookies.get("ltuid"))
         device_id = cookies.get("device_id") or _fallback_device_id()
@@ -724,6 +780,8 @@ class NotesPoller:
         server = recognize_genshin_server(uid)
         query = {"role_id": str(uid), "server": server}
         headers = _base_headers(cookies, device_id, fp, fp_file)
+        if challenge:
+            headers["x-rpc-challenge"] = str(challenge)
         headers["DS"] = get_ds(query)
         url = DAILY_NOTE_URL + "?" + "&".join(f"{k}={query[k]}" for k in query)
         req = urllib.request.Request(url, headers=headers, method="GET")
@@ -774,10 +832,23 @@ class NotesPoller:
         2) 把胡桃工具箱里同账号最新令牌同步进来，重试一次 dailyNote
         仍失败才如实报错。
         """
-        data, uid = self._request_daily_note(cookies)
+        ltuid_key = str(cookies.get("ltuid_v2") or cookies.get("ltuid") or "")
+        challenge = self.challenges.get(ltuid_key, "")
+        data, uid = self._request_daily_note(cookies, challenge)
         if data.get("retcode") == 0:
+            self.pending_verify.pop(ltuid_key, None)
             return self._structure(data.get("data") or {}, uid)
         first_rc = data.get("retcode")
+        if first_rc == 1034 and challenge:
+            # 验证凭证过期：清掉后不带挑战再试一次，仍 1034 就标记为待验证
+            self.forget_challenge(ltuid_key)
+            data, uid = self._request_daily_note(cookies)
+            first_rc = data.get("retcode")
+            if first_rc == 0:
+                self.pending_verify.pop(ltuid_key, None)
+                return self._structure(data.get("data") or {}, uid)
+        if first_rc == 1034:
+            self.pending_verify[ltuid_key] = True
         widget_err = ""
         try:
             wdata, wid = self._request_widget_note(cookies)
@@ -810,20 +881,31 @@ class NotesPoller:
         tf = tf_raw if isinstance(tf_raw, dict) else {}
         tf_rec = tf.get("recovery_time") or {}
         tf_ready = bool(tf.get("obtained")) and bool(tf_rec.get("reached"))
-        tf_remain = ""
+        # recovery 必须是秒数（界面要拿它做本地倒计时），展示文本另存 recovery_text；
+        # 接口给的是 Day/Hour/Minute/Second 四段，解析不出来就留 None，不编 0
+        tf_remain_sec = None
+        tf_remain_text = ""
         if tf.get("obtained") and not tf_ready:
-            tf_remain = (f"{tf_rec.get('Day', 0)}天{tf_rec.get('Hour', 0)}时"
-                         f"{tf_rec.get('Minute', 0)}分")
+            try:
+                tf_remain_sec = (int(tf_rec.get("Day") or 0) * 86400
+                                 + int(tf_rec.get("Hour") or 0) * 3600
+                                 + int(tf_rec.get("Minute") or 0) * 60
+                                 + int(tf_rec.get("Second") or 0))
+            except (TypeError, ValueError):
+                tf_remain_sec = None
+            tf_remain_text = (f"{tf_rec.get('Day', 0)}天{tf_rec.get('Hour', 0)}时"
+                              f"{tf_rec.get('Minute', 0)}分")
         wa = data.get("week_active_progress") or {}
         expeditions = data.get("expeditions") or []
         exp_finished = sum(1 for e in expeditions if e.get("status") == "Finished")
         exp_remain_sec = None
         for e in expeditions:
             if e.get("status") != "Finished":
-                rt = e.get("remained_time")
-                if isinstance(rt, (int, float)) and rt >= 0:
+                # 接口的 remained_time 是字符串（"23465"），不能只认数字
+                rt = _to_sec(e.get("remained_time"))
+                if rt is not None and rt >= 0:
                     exp_remain_sec = min(
-                        rt, exp_remain_sec) if exp_remain_sec is not None else int(rt)
+                        rt, exp_remain_sec) if exp_remain_sec is not None else rt
         return {
             "uid": uid,
             "source": source,
@@ -863,7 +945,8 @@ class NotesPoller:
             "transformer": (None if not isinstance(tf_raw, dict) else {
                 "obtained": bool(tf.get("obtained")),
                 "ready": tf_ready,
-                "recovery": tf_remain,
+                "recovery": tf_remain_sec,
+                "recovery_text": tf_remain_text,
             }),
             "expedition": {
                 "current": data.get("current_expedition_num"),
@@ -874,8 +957,7 @@ class NotesPoller:
                 "items": [
                     {"icon": e.get("avatar_side_icon") or "",
                      "status": e.get("status") or "",
-                     "remain_sec": e.get("remained_time")
-                     if isinstance(e.get("remained_time"), (int, float)) else None}
+                     "remain_sec": _to_sec(e.get("remained_time"))}
                     for e in expeditions
                 ],
             },
@@ -889,8 +971,9 @@ class NotesPoller:
                 "unlocked": bool(wa.get("unlock", False)),
                 "weekday": wa.get("current_weekday"),
             },
-            # 周本树脂减免剩余次数（本周剩余）
+            # 周本（值得铭记的强敌）树脂减免次数：本周剩余 / 每周上限
             "resin_discount": data.get("remain_resin_discount_num"),
+            "resin_discount_limit": data.get("resin_discount_num_limit"),
         }
 
     @staticmethod
@@ -916,13 +999,20 @@ class NotesPoller:
         except (TypeError, ValueError):
             return 0
 
-    def fetch_all(self) -> list:
+    def fetch_all(self, only=None) -> list:
         """逐账号拉取便签，单账号失败不影响其他账号。
 
+        only：只拉这些 ltuid（便签页单账号刷新用），其余账号跳过。
         返回 [{ltuid, name, ok, note/error}]。
         """
         out = []
+        want = None
+        if only is not None:
+            seq = only if isinstance(only, (list, tuple, set)) else [only]
+            want = {str(x) for x in seq if x}
         for acc in self.list_accounts():
+            if want is not None and str(acc["ltuid"]) not in want:
+                continue
             try:
                 note = self.fetch_notes(acc["cookies"])
                 out.append({"ltuid": acc["ltuid"], "name": acc["name"],
@@ -1077,7 +1167,7 @@ def classify_note(note: dict) -> dict:
     elif tf_ready:
         tf_desc = "参质变仪可用"
     elif tf.get("obtained"):
-        tf_desc = f"参质变仪恢复中 {tf.get('recovery', '')}"
+        tf_desc = f"参质变仪恢复中 {tf.get('recovery_text') or ''}"
     else:
         tf_desc = "参质变仪未获得"
 
@@ -1132,6 +1222,16 @@ def classify_note(note: dict) -> dict:
         "period_active_cur": pa_cur, "period_active_total": pa_total,
         "resin_discount": rd, "resin_discount_desc": rd_desc,
     }
+
+
+def _to_sec(v):
+    """接口里的剩余时间常是字符串（"23465"），统一转成 int 秒；转不出返回 None。"""
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        return int(float(v))
+    except (TypeError, ValueError):
+        return None
 
 
 def resin_full_time(resin, max_resin, recovery_sec: int = 0) -> int:

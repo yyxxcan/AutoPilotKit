@@ -464,6 +464,57 @@ def _ph_clean(v):
     s = "" if v is None else str(v).strip()
     return "" if s in _PH_VALUES else s
 
+_WEEK_CN = "一二三四五六日"
+
+
+def _norm_weekday(v):
+    """把单个星期值归一成 0=周一..6=周日；无法识别返回 None。
+
+    兼容三种历史写法：中文「一」「周一」「周一」；数字 0-6（0=周一）；数字 7（周日）。
+    """
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        if 0 <= v <= 6:
+            return v
+        return 6 if v == 7 else None
+    s = str(v).strip()
+    if not s:
+        return None
+    s = s.replace("星期", "").replace("礼拜", "").replace("周", "").strip()
+    if s in _WEEK_CN:
+        return _WEEK_CN.index(s)
+    if s in ("天", "日"):
+        return 6
+    try:
+        n = int(s)
+    except Exception:
+        return None
+    if 0 <= n <= 6:
+        return n
+    return 6 if n == 7 else None
+
+
+def _norm_weekdays(vals):
+    """批量归一星期集合；集合里出现 7 时按 1-7（1=周一）整体换算，避免错位一天。"""
+    nums, cns = [], []
+    for v in (vals or []):
+        s = str(v).strip().replace("星期", "").replace("礼拜", "").replace("周", "")
+        if s.isdigit():
+            nums.append(int(s))
+            continue
+        n = _norm_weekday(v)
+        if n is not None:
+            cns.append(n)
+    one_based = 7 in nums
+    for n in nums:
+        if one_based:
+            cns.append((n - 1) % 7)
+        else:
+            cns.append(6 if n == 7 else n)
+    return cns
+
+
 def _sched_group_opts():
     """调度组候选：优先读取 BetterGI 真实调度组（discover_scheduler_groups），
     无可发现配置时回退占位选项（避免弹窗空白）。只读，不写 BetterGI 配置。"""
@@ -13577,7 +13628,8 @@ class MainWindow(QMainWindow):
         p = {}
         if mode == "每周":
             cbs = getattr(self, "_week_cbs", []) or []
-            p["weekdays"] = [cb.text() for cb in cbs if cb.isChecked()]
+            # 统一落 0=周一 的数字编号：以前存的是「一/二」中文，引擎判定只认数字，等于永不触发
+            p["weekdays"] = [i for i, cb in enumerate(cbs) if cb.isChecked()]
         elif mode in ("一次性", "指定日期"):
             p["dates"] = sorted(getattr(self, "_date_sel", set()) or set())
         elif mode == "便签":
@@ -19396,12 +19448,8 @@ class MainWindow(QMainWindow):
                 d = now.date() + timedelta(days=offset)
                 wd = d.weekday()  # 0=周一
                 ok = False
-                for w in wds:
-                    try:
-                        w = int(w)
-                    except Exception:
-                        w = str(w)
-                    if isinstance(w, int) and (w == wd or w == wd + 1):
+                for w in _norm_weekdays(wds):
+                    if w == wd:
                         ok = True
                         break
                 if not ok:
@@ -19514,12 +19562,8 @@ class MainWindow(QMainWindow):
             if wds:
                 wd = now.tm_wday  # 0=周一
                 ok = False
-                for w in wds:
-                    try:
-                        w = int(w)
-                    except Exception:
-                        w = str(w)
-                    if isinstance(w, int) and (w == wd or w == wd + 1):
+                for w in _norm_weekdays(wds):
+                    if w == wd:
                         ok = True
                         break
                 if not ok:
@@ -20250,12 +20294,8 @@ class MainWindow(QMainWindow):
             if not wds:
                 return False
             wd = now.tm_wday  # 0=周一
-            for w in wds:
-                try:
-                    w = int(w)
-                except Exception:
-                    continue
-                if w in (wd, wd + 1):
+            for w in _norm_weekdays(wds):
+                if w == wd:
                     return True
             return False
         if st in ("once", "date"):

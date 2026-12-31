@@ -403,104 +403,135 @@ class GenshinMultiAccountScheduler:
             self.start_stop_btn.config(text="启动定时器", bg="#52C41A", activebackground="#389E0D")
             self.status_var.set("定时器已停止")
 
+    def _ui_status(self, msg):
+        """线程里改状态栏的统一入口：界面已销毁也不许抛异常把线程带走。"""
+        try:
+            self.root.after(0, lambda m=msg: self.status_var.set(m))
+        except Exception:
+            pass
+
+    def _mark_stopped_abnormal(self, why=""):
+        """线程异常退出时复位界面，避免"显示运行中、实际早停了"。"""
+        self.running = False
+        try:
+            self.start_stop_btn.config(text="启动定时器", bg="#52C41A", activebackground="#389E0D")
+        except Exception:
+            pass
+        try:
+            self.status_var.set("定时器已停止" + ("（%s）" % why if why else ""))
+        except Exception:
+            pass
+
     def _scheduler_loop(self):
         """定时器后台线程：30秒轮询 + 去重 + 休眠补偿。
 
-        每次循环比较当前 HH:MM 与调度时间，匹配则触发。
-        使用 last_triggered 字典去重，确保同一分钟只触发一次。
-        若检测到时间跳跃 > 90 秒（系统休眠恢复），补偿执行错过的触发。
+        整轮包 try：脏配置、缺字段、启动失败都不许把线程打死。
+        原实现里一个 KeyError 就会让线程静默退出，界面却仍显示"定时器运行中"。
         """
-        last_triggered = {}  # key=schedule index, value=最后触发日期字符串
+        last_triggered = {}  # key=schedule id/index, value=最后触发日期字符串
         last_check = datetime.now()
+        err = ""
+        try:
+            while self.running:
+                try:
+                    cfg = load_config()  # 每轮重载，支持外部修改
+                    schedules = [s for s in (cfg.get("schedules") or []) if isinstance(s, dict)]
+                    now = datetime.now()
+                    current_time = now.strftime("%H:%M")
+                    current_date = now.strftime("%Y-%m-%d")
 
-        while self.running:
-            cfg = load_config()  # 每次循环重载，支持外部修改
-            now = datetime.now()
-            current_time = now.strftime("%H:%M")
-            current_date = now.strftime("%Y-%m-%d")
+                    # ---- 检测时间跳跃（系统休眠恢复），补偿错过触发 ----
+                    if (now - last_check).total_seconds() > 90:
+                        for i, schedule in enumerate(schedules):
+                            try:
+                                h, m = map(int, str(schedule.get("time") or "").split(":"))
+                            except (ValueError, AttributeError):
+                                continue
+                            trigger_today = now.replace(hour=h, minute=m, second=0, microsecond=0)
+                            # 触发时间落入休眠窗口
+                            if not (last_check <= trigger_today <= now):
+                                continue
+                            sid = schedule.get("id", str(i))
+                            if schedule.get("repeat", True):
+                                if last_triggered.get(sid) == current_date:
+                                    continue
+                            else:
+                                if schedule.get("last_run") == current_date:
+                                    continue
+                            last_triggered[sid] = current_date
+                            # ---- 跳过下一次执行：到点不执行并清除标记 ----
+                            if schedule.get("skip_next", False):
+                                schedule["skip_next"] = False
+                                save_config(cfg)
+                                self._ui_status("已跳过下一次执行：%s - %s 任务"
+                                                % (schedule.get("time"),
+                                                   os.path.basename(str(schedule.get("exe") or ""))))
+                                continue
+                            if not schedule.get("repeat", True):
+                                schedule["last_run"] = current_date
+                            self._launch_exe(schedule, cfg)
 
-            # ---- 检测时间跳跃（系统休眠恢复），补偿错过触发 ----
-            gap = (now - last_check).total_seconds()
-            if gap > 90:
-                for i, schedule in enumerate(cfg["schedules"]):
-                    try:
-                        h, m = map(int, schedule["time"].split(":"))
-                    except (ValueError, AttributeError):
-                        continue
-                    trigger_today = now.replace(hour=h, minute=m, second=0, microsecond=0)
-                    # 触发时间落入休眠窗口
-                    if not (last_check <= trigger_today <= now):
-                        continue
-                    # 去重
-                    sid = schedule.get("id", str(i))
-                    if schedule.get("repeat", True):
-                        if last_triggered.get(sid) == current_date:
+                    # ---- 常规到点检查 ----
+                    for i, schedule in enumerate(schedules):
+                        if str(schedule.get("time") or "") != current_time:
                             continue
-                    else:
-                        if schedule.get("last_run") == current_date:
+                        sid = schedule.get("id", str(i))
+
+                        # ---- 去重：同一分钟只触发一次 ----
+                        if schedule.get("repeat", True):
+                            if last_triggered.get(sid) == current_date:
+                                continue
+                        else:
+                            if schedule.get("last_run") == current_date:
+                                continue
+                            schedule["last_run"] = current_date
+
+                        last_triggered[sid] = current_date
+
+                        # ---- 跳过下一次执行：到点不执行并清除标记 ----
+                        if schedule.get("skip_next", False):
+                            schedule["skip_next"] = False
+                            save_config(cfg)
+                            self._ui_status("已跳过下一次执行：%s - %s 任务"
+                                            % (schedule.get("time"),
+                                               os.path.basename(str(schedule.get("exe") or ""))))
                             continue
-                    last_triggered[sid] = current_date
-                    # ---- 跳过下一次执行：到点不执行并清除标记 ----
-                    if schedule.get("skip_next", False):
-                        schedule["skip_next"] = False
-                        save_config(cfg)
-                        desc = f"{schedule['time']} - {os.path.basename(schedule['exe'])}"
-                        self.root.after(0, lambda d=desc: self.status_var.set(
-                            f"已跳过下一次执行：{d} 任务"))
-                        continue
-                    if not schedule.get("repeat", True):
-                        schedule["last_run"] = current_date
-                    self._launch_exe(schedule)
 
-            for i, schedule in enumerate(cfg["schedules"]):
-                if schedule["time"] != current_time:
-                    continue
+                        self._launch_exe(schedule, cfg)
 
-                sid = schedule.get("id", str(i))
+                    last_check = now
+                except Exception as e:
+                    err = "%s" % e
+                    _cfg_log("定时器单轮检查异常：%r" % e)
+                    self._ui_status("定时器本轮检查出错：%s" % err)
+                time.sleep(30)  # 每30秒检查一次
+        except Exception as e:
+            err = "%s" % e
+            _cfg_log("定时器线程异常退出：%r" % e)
+        finally:
+            if self.running:
+                _e = err
+                self.root.after(0, lambda: self._mark_stopped_abnormal(("异常：%s" % _e) if _e else ""))
 
-                # ---- 去重：同一分钟只触发一次 ----
-                if schedule.get("repeat", True):
-                    if last_triggered.get(sid) == current_date:
-                        continue
-                else:
-                    # 仅一次，检查是否已执行过
-                    if schedule.get("last_run") == current_date:
-                        continue
-                    schedule["last_run"] = current_date
+    def _launch_exe(self, schedule, cfg=None):
+        """启动指定调度的可执行文件。
 
-                last_triggered[sid] = current_date
-
-                # ---- 跳过下一次执行：到点不执行并清除标记 ----
-                if schedule.get("skip_next", False):
-                    schedule["skip_next"] = False
-                    save_config(cfg)
-                    desc = f"{schedule['time']} - {os.path.basename(schedule['exe'])}"
-                    self.root.after(0, lambda d=desc: self.status_var.set(
-                        f"已跳过下一次执行：{d} 任务"))
-                    continue
-
-                self._launch_exe(schedule)
-
-            last_check = now
-            time.sleep(30)  # 每30秒检查一次
-
-    def _launch_exe(self, schedule):
-        """启动指定调度的可执行文件"""
-        exe_path = schedule["exe"]
-        if os.path.isfile(exe_path):
+        落盘写本轮刚读到的 cfg（而不是界面里那份旧对象），否则会把循环里刚改的
+        last_run / skip_next 用旧数据覆盖回去。
+        """
+        exe_path = str((schedule or {}).get("exe") or "")
+        if exe_path and os.path.isfile(exe_path):
             try:
                 subprocess.Popen([exe_path], shell=True,
-                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                self.root.after(0, lambda: self.status_var.set(f"已启动: {os.path.basename(exe_path)}"))
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                self._ui_status("已启动: %s" % os.path.basename(exe_path))
             except Exception as e:
-                # except 块结束后 e 会被解绑，lambda 延迟执行时取不到，须先绑定为局部消息
-                _msg = f"启动失败: {e}"
-                self.root.after(0, lambda: self.status_var.set(_msg))
+                self._ui_status("启动失败: %s" % e)
         else:
-            self.root.after(0, lambda: self.status_var.set(f"文件不存在: {exe_path}"))
+            self._ui_status("文件不存在: %s" % exe_path)
 
-        # 每次触发后保存 config（持久化 last_run 等）
-        save_config(self.cfg)
+        # 每次触发后保存 config（持久化 last_run / skip_next 等）
+        save_config(cfg if cfg is not None else self.cfg)
 
 # ============================================================
 # 入口

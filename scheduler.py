@@ -6,7 +6,7 @@ GenshinMultiAccountScheduler - 原神一条龙定时启动器
 一个简单的 GUI 程序，用来定时启动 AutoPilotKit。
 """
 
-import os, sys, json, time, subprocess, threading
+import os, sys, json, time, glob, subprocess, threading
 from datetime import datetime, timedelta
 from pathlib import Path
 import tkinter as tk
@@ -23,25 +23,123 @@ _scheduler_lock = threading.Lock()
 # ============================================================
 # 配置管理
 # ============================================================
+_CFG_LOG_LOCK = threading.Lock()
+
+
+def _cfg_log(msg):
+    """配置异常记录：写 scheduler_config.json.errors.log，同时打印一行。"""
+    try:
+        with _CFG_LOG_LOCK:
+            with open(str(CONFIG_PATH) + ".errors.log", "a", encoding="utf-8") as f:
+                f.write("%s  %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
+    except Exception:
+        pass
+    try:
+        print("[定时启动器] %s" % msg)
+    except Exception:
+        pass
+
+
+def _atomic_write_json(path, obj):
+    """写临时文件 -> flush+fsync -> 原子替换，避免断电/强杀留下半截 JSON。"""
+    path = str(path)
+    tmp = path + ".tmp"
+    try:
+        os.makedirs(os.path.dirname(tmp) or ".", exist_ok=True)
+    except Exception:
+        pass
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=2)
+        try:
+            f.flush()
+            os.fsync(f.fileno())
+        except Exception:
+            pass
+    os.replace(tmp, path)
+
+
+def _config_backup(path, keep=5):
+    """保存前备份为 <名字>.autobak_<时间戳>，只保留最近 keep 份。"""
+    path = str(path)
+    if not os.path.isfile(path):
+        return
+    try:
+        _dir = os.path.dirname(path) or "."
+        _base = os.path.basename(path)
+        dst = os.path.join(_dir, "%s.autobak_%s" % (_base, time.strftime("%Y%m%d_%H%M%S")))
+        with open(path, "rb") as _src, open(dst, "wb") as _out:
+            _out.write(_src.read())
+        _baks = sorted(glob.glob(os.path.join(_dir, _base + ".autobak_*")))
+        for _old in _baks[:-max(1, int(keep))]:
+            try:
+                os.unlink(_old)
+            except OSError:
+                pass
+    except Exception as _e:
+        _cfg_log("备份定时启动器配置失败：%s" % _e)
+
+
+def _load_json_recover(path, default, label=""):
+    """读取 JSON；损坏时改名留证并回退最近备份。返回 (data, note)。"""
+    path = str(path)
+    if not os.path.isfile(path):
+        return default, "missing"
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f), "ok"
+    except Exception as _e:
+        _base = os.path.basename(path)
+        _dir = os.path.dirname(path) or "."
+        bad = "%s.bad_%s" % (path, time.strftime("%Y%m%d_%H%M%S"))
+        try:
+            os.replace(path, bad)
+            _cfg_log("%s 解析失败（%s），坏文件已改名留证：%s"
+                     % (label or _base, _e, os.path.basename(bad)))
+        except Exception:
+            _cfg_log("%s 解析失败（%s），留证改名也失败" % (label or _base, _e))
+        for _bak in reversed(sorted(glob.glob(os.path.join(_dir, _base + ".autobak_*")))):
+            try:
+                with open(_bak, "r", encoding="utf-8") as f:
+                    _data = json.load(f)
+            except Exception:
+                continue
+            _cfg_log("%s 已从备份恢复：%s" % (label or _base, os.path.basename(_bak)))
+            try:
+                _atomic_write_json(path, _data)
+            except Exception:
+                pass
+            return _data, "recovered:%s" % os.path.basename(_bak)
+        _cfg_log("%s 没有可用备份，本次按空配置继续" % (label or _base))
+        return default, "broken"
+
+
 def load_config():
     defaults = {
         "exe_path": "AutoPilotKit_NoAccounts.exe",
         "schedules": []
     }
-    if CONFIG_PATH.is_file():
-        with _scheduler_lock:
-            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-                user_cfg = json.load(f)
-        for key, default_val in defaults.items():
-            if key not in user_cfg:
-                user_cfg[key] = default_val
-        return user_cfg
-    return defaults
+    user_cfg, note = _load_json_recover(CONFIG_PATH, {}, "定时启动器 scheduler_config.json")
+    if not isinstance(user_cfg, dict):
+        _cfg_log("定时启动器 scheduler_config.json 内容不是对象，按默认配置继续")
+        user_cfg = {}
+    if note not in ("ok", "missing"):
+        _cfg_log("定时启动器配置读取状态：%s" % note)
+    for key, default_val in defaults.items():
+        if key not in user_cfg:
+            user_cfg[key] = default_val
+    return user_cfg
+
 
 def save_config(cfg):
+    """备份 + 原子写；失败返回 False，旧文件保持不动。"""
     with _scheduler_lock:
-        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        try:
+            _config_backup(str(CONFIG_PATH))
+            _atomic_write_json(CONFIG_PATH, cfg)
+            return True
+        except Exception as e:
+            _cfg_log("定时启动器 scheduler_config.json 保存失败：%s" % e)
+            return False
 
 # ============================================================
 # 主窗口

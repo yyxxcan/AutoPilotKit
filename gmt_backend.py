@@ -306,6 +306,121 @@ def _read_disk_json(path):
         return None
 
 
+# ── 配置文件安全读写（原子写 + 备份 + 损坏自愈）─────────────────────────────
+# 直接 open(path, "w") 写 JSON，在断电 / 强杀 / 两个进程并发写时会留下半截文件；
+# 下一次 load 解析失败就退化成"空配置"，用户看到的是账号、定时任务、便签配置
+# 凭空消失且没有任何提示。这里统一改成：
+#   写：先写 <path>.tmp，flush+fsync 后 os.replace 原子覆盖；
+#   读：解析失败先把坏文件改名留证，再回退最近一份 .autobak，仍失败才用默认值。
+# 所有异常都落 config_errors.log（与业务日志一起按天清理），不再静默。
+_CFG_LOG_LOCK = threading.Lock()
+
+
+def _cfg_log(msg: str) -> None:
+    """配置异常记录：写 <数据目录>/config_errors.log，同时打印一行到控制台。"""
+    try:
+        _p = os.path.join(_DATA_DIR, "config_errors.log")
+        with _CFG_LOG_LOCK:
+            with open(_p, "a", encoding="utf-8") as f:
+                f.write("%s  %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
+    except Exception:
+        pass
+    try:
+        print("[配置] %s" % msg)
+    except Exception:
+        pass
+
+
+def _atomic_write_json(path: str, obj) -> None:
+    """原子写入 JSON：.tmp → flush+fsync → os.replace。失败抛异常给调用方。"""
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    except Exception:
+        pass
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=2)
+        try:
+            f.flush()
+            os.fsync(f.fileno())
+        except Exception:
+            pass
+    os.replace(tmp, path)
+
+
+def _config_backup(path: str, keep: int = 5) -> None:
+    """保存前把现有文件备份为 <名字>.autobak_<时间戳>，只保留最近 keep 份。"""
+    if not os.path.isfile(path):
+        return
+    try:
+        _dir = os.path.dirname(path) or "."
+        _base = os.path.basename(path)
+        _stamp = time.strftime("%Y%m%d_%H%M%S")
+        dst = os.path.join(_dir, "%s.autobak_%s" % (_base, _stamp))
+        with open(path, "rb") as _src, open(dst, "wb") as _out:
+            _out.write(_src.read())
+        _baks = sorted(glob.glob(os.path.join(_dir, _base + ".autobak_*")))
+        for _old in _baks[:-max(1, int(keep))]:
+            if "_shrink_" in os.path.basename(_old):
+                continue
+            try:
+                os.remove(_old)
+            except OSError:
+                pass
+    except Exception as _e:
+        _cfg_log("备份 %s 失败：%s" % (os.path.basename(path), _e))
+
+
+def _save_json_safe(path: str, obj, label: str = "", keep: int = 5,
+                    backup: bool = True) -> bool:
+    """备份 + 原子写。返回是否成功；失败写日志并保留旧文件不动。"""
+    if backup:
+        _config_backup(path, keep=keep)
+    try:
+        _atomic_write_json(path, obj)
+        return True
+    except Exception as _e:
+        _cfg_log("%s 保存失败（%s）：%s" % (label or os.path.basename(path), path, _e))
+        return False
+
+
+def _load_json_recover(path: str, default, label: str = ""):
+    """读取 JSON；损坏时改名留证并回退最近备份。返回 (data, note)。
+
+    note: "ok" / "missing" / "recovered:<备份名>" / "broken"。
+    回退成功后会把恢复出来的内容原子写回，保证下次直读就是好的。
+    """
+    if not os.path.isfile(path):
+        return default, "missing"
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f), "ok"
+    except Exception as _e:
+        _base = os.path.basename(path)
+        _dir = os.path.dirname(path) or "."
+        bad = "%s.bad_%s" % (path, time.strftime("%Y%m%d_%H%M%S"))
+        try:
+            os.replace(path, bad)
+            _cfg_log("%s 解析失败（%s），坏文件已改名留证：%s"
+                     % (label or _base, _e, os.path.basename(bad)))
+        except Exception:
+            _cfg_log("%s 解析失败（%s），留证改名也失败" % (label or _base, _e))
+        for _bak in reversed(sorted(glob.glob(os.path.join(_dir, _base + ".autobak_*")))):
+            try:
+                with open(_bak, "r", encoding="utf-8") as f:
+                    _data = json.load(f)
+            except Exception:
+                continue
+            _cfg_log("%s 已从备份恢复：%s" % (label or _base, os.path.basename(_bak)))
+            try:
+                _atomic_write_json(path, _data)
+            except Exception:
+                pass
+            return _data, "recovered:%s" % os.path.basename(_bak)
+        _cfg_log("%s 没有可用备份，本次按空配置继续" % (label or _base))
+        return default, "broken"
+
+
 def _default_config() -> dict:
     return {
         "accounts": [],
@@ -445,11 +560,16 @@ def load_config() -> dict:
     if _config_cache is not None and mtime == _config_cache_mtime:
         return json.loads(json.dumps(_config_cache))
     if os.path.isfile(CONFIG_PATH):
-        try:
-            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-                user_cfg = json.load(f)
-        except Exception:
+        user_cfg, _note = _load_json_recover(CONFIG_PATH, {}, "配置 config.json")
+        if not isinstance(user_cfg, dict):
             user_cfg = {}
+        if str(_note).startswith("recovered"):
+            # 刚用备份恢复过，文件内容与 mtime 都变了，重新取样，
+            # 否则缓存会一直认为"没变化"，界面读到的还是旧的坏值
+            try:
+                mtime = os.path.getmtime(CONFIG_PATH)
+            except OSError:
+                mtime = 0
         cfg = _deep_merge(_default_config(), user_cfg)
     else:
         cfg = _default_config()
@@ -528,8 +648,9 @@ def save_config(cfg: dict) -> None:
         except Exception:
             final = cfg
     _backup_config_before_save(final)
-    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-        json.dump(final, f, ensure_ascii=False, indent=2)
+    # 原子写：半截文件会让下次启动退化成空配置，表现为账号与设置全部消失
+    if not _save_json_safe(CONFIG_PATH, final, "配置 config.json", backup=False):
+        return
     try:
         _config_cache = json.loads(json.dumps(final))
         _config_cache_mtime = os.path.getmtime(CONFIG_PATH)
@@ -547,11 +668,15 @@ def load_scheduler_config() -> dict:
     if _scheduler_cache is not None and mtime == _scheduler_cache_mtime:
         return json.loads(json.dumps(_scheduler_cache))
     if os.path.isfile(SCHEDULER_CONFIG_PATH):
-        try:
-            with open(SCHEDULER_CONFIG_PATH, "r", encoding="utf-8") as f:
-                user_cfg = json.load(f)
-        except Exception:
+        user_cfg, _note = _load_json_recover(
+            SCHEDULER_CONFIG_PATH, {}, "定时任务 scheduler_config.json")
+        if not isinstance(user_cfg, dict):
             user_cfg = {}
+        if str(_note).startswith("recovered"):
+            try:
+                mtime = os.path.getmtime(SCHEDULER_CONFIG_PATH)
+            except OSError:
+                mtime = 0
         user_cfg.setdefault("schedules", [])
         cfg = user_cfg
     else:
@@ -572,8 +697,9 @@ def save_scheduler_config(cfg: dict) -> None:
             final = _merge_disk_cfg(disk, _scheduler_baseline, cfg)
         except Exception:
             final = cfg
-    with open(SCHEDULER_CONFIG_PATH, "w", encoding="utf-8") as f:
-        json.dump(final, f, ensure_ascii=False, indent=2)
+    if not _save_json_safe(SCHEDULER_CONFIG_PATH, final,
+                           "定时任务 scheduler_config.json"):
+        return
     try:
         _scheduler_cache = json.loads(json.dumps(final))
         _scheduler_cache_mtime = os.path.getmtime(SCHEDULER_CONFIG_PATH)
@@ -586,10 +712,9 @@ def load_checkin_config() -> dict:
     """加载定时签到配置。返回 {"checkins": [], "enabled": False}（对齐原版）。"""
     if not os.path.exists(CHECKIN_SCHEDULE_PATH):
         return {"checkins": [], "enabled": False}
-    try:
-        with open(CHECKIN_SCHEDULE_PATH, "r", encoding="utf-8") as f:
-            cfg = json.load(f)
-    except Exception:
+    cfg, _note = _load_json_recover(
+        CHECKIN_SCHEDULE_PATH, {}, "定时签到 checkin_config.json")
+    if not isinstance(cfg, dict):
         cfg = {}
     cfg.setdefault("checkins", [])
     cfg.setdefault("enabled", False)
@@ -597,8 +722,8 @@ def load_checkin_config() -> dict:
 
 
 def save_checkin_config(cfg: dict) -> None:
-    with open(CHECKIN_SCHEDULE_PATH, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    """保存定时签到配置：原子写 + 备份（半截文件会让整份签到计划消失）。"""
+    _save_json_safe(CHECKIN_SCHEDULE_PATH, cfg, "定时签到 checkin_config.json")
 
 
 # ---------------------------------------------------------------- 智能便签零散配置
@@ -612,11 +737,8 @@ def load_note_config() -> dict:
     """加载智能便签零散配置（全局默认 + 账号级）。文件缺失/损坏返回空结构。"""
     if not os.path.exists(NOTE_CONFIG_PATH):
         return {}
-    try:
-        with open(NOTE_CONFIG_PATH, "r", encoding="utf-8") as f:
-            cfg = json.load(f)
-    except Exception:
-        return {}
+    cfg, _note = _load_json_recover(
+        NOTE_CONFIG_PATH, {}, "便签配置 note_config.json")
     if not isinstance(cfg, dict):
         return {}
     return cfg
@@ -680,11 +802,8 @@ def save_note_config(defaults: dict, accounts: dict, smart_note=None,
             part_presets = old["part_presets"]
     if isinstance(part_presets, dict):
         data["part_presets"] = part_presets
-    try:
-        with open(NOTE_CONFIG_PATH, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-    except Exception:
-        pass
+    # 原子写 + 备份：note_config.json 是逐项配出来的，写坏一次全部清零
+    _save_json_safe(NOTE_CONFIG_PATH, data, "便签配置 note_config.json")
 
 
 def save_note_cfg_part(account_name, part, values) -> None:
@@ -715,8 +834,7 @@ def save_note_cfg_part(account_name, part, values) -> None:
         sec["cfg"] = cfg
     cfg[key] = dict(values)
     try:
-        with open(NOTE_CONFIG_PATH, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        _save_json_safe(NOTE_CONFIG_PATH, data)
     except Exception:
         pass
 
@@ -1144,8 +1262,7 @@ def save_domain_catalog(domains) -> bool:
             rows.append(list(d)[:3])
     data = {"updated": time.strftime("%Y-%m-%d %H:%M:%S"), "domains": rows}
     try:
-        with open(DOMAIN_CATALOG_PATH, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        _save_json_safe(DOMAIN_CATALOG_PATH, data)
         return True
     except Exception:
         return False
@@ -2810,8 +2927,7 @@ def save_call_config(cfg: dict) -> None:
                 pass
         data.update(dict(cfg or {}))
         data["calls"] = [c for c in (data.get("calls") or []) if isinstance(c, dict)]
-        with open(CALL_CONFIG_PATH, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        _save_json_safe(CALL_CONFIG_PATH, data)
     except Exception:
         pass
 
@@ -2864,8 +2980,7 @@ def save_schedtask_config(cfg):
     """落盘调度器任务页本地化配置。"""
     try:
         os.makedirs(os.path.dirname(SCHEDTASK_CONFIG_PATH), exist_ok=True)
-        with open(SCHEDTASK_CONFIG_PATH, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        _save_json_safe(SCHEDTASK_CONFIG_PATH, cfg)
     except Exception:
         pass
 
@@ -2887,8 +3002,7 @@ def save_ckacct_config(cfg):
     """落盘账号签到页本地化配置。"""
     try:
         os.makedirs(os.path.dirname(CKACCT_CONFIG_PATH), exist_ok=True)
-        with open(CKACCT_CONFIG_PATH, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        _save_json_safe(CKACCT_CONFIG_PATH, cfg)
     except Exception:
         pass
 
@@ -5715,11 +5829,8 @@ def write_bgi_config_sections(patch, cfg=None, log_func=None):
             _shutil.copy2(p, bak)
     except Exception:
         pass
-    try:
-        with open(p, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        return False, {}, f"写回失败：{e}"
+    if not _save_json_safe(p, data, backup=False):
+        return False, {}, "写回失败：写盘异常，详见 config_errors.log"
     _lg(f"[便签] 已写入 BetterGI 全局配置：{p}")
     return True, old, ""
 
@@ -6045,8 +6156,7 @@ def note_cache_set(account_name, note, date_key=None):
                   "ts": time.time(), "data": note}
     data["note_cache"] = cache
     try:
-        with open(NOTE_CONFIG_PATH, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        _save_json_safe(NOTE_CONFIG_PATH, data)
         return True
     except Exception:
         return False
@@ -8126,11 +8236,8 @@ def apply_smart_note_config(account_name, config_name, cfg=None, log_func=None,
         snapshot["written"] = False
         snapshot["dry_run"] = True
         return snapshot
-    try:
-        with open(p, "w", encoding="utf-8") as f:
-            json.dump(od, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        _lg(f"[便签] 写回一条龙配置失败：{p}（错误：{e}）")
+    if not _save_json_safe(p, od, backup=False):
+        _lg(f"[便签] 写回一条龙配置失败：{p}（详见 config_errors.log）")
         return None
     _lg(f"[便签] 已写入 {len(snapshot['fields'])} 个字段、"
         f"{len(snapshot.get('task_enabled') or {})} 个任务开关"
@@ -8215,11 +8322,8 @@ def restore_bgi_config_sections(path, fields, log_func=None):
     if not changed:
         _lg(f"[便签] BetterGI 配置没有需要还原的字段，保持原样：{path}")
         return True
-    try:
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        _lg(f"[便签] 还原时写回 BetterGI 配置失败：{path}（错误：{e}）")
+    if not _save_json_safe(path, data, backup=False):
+        _lg(f"[便签] 还原时写回 BetterGI 配置失败：{path}（详见 config_errors.log）")
         return False
     _lg(f"[便签] 已还原 BetterGI 全局配置：{path}")
     return True
@@ -8297,11 +8401,8 @@ def restore_smart_note_config(snapshot, log_func=None):
     if not changed:
         _lg(f"[便签] 没有需要还原的字段，配置文件保持原样：{p}")
         return
-    try:
-        with open(p, "w", encoding="utf-8") as f:
-            json.dump(od, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        _lg(f"[便签] 还原时写回一条龙配置失败：{p}（错误：{e}）")
+    if not _save_json_safe(p, od, backup=False):
+        _lg(f"[便签] 还原时写回一条龙配置失败：{p}（详见 config_errors.log）")
         return
     _lg(f"[便签] 已还原一条龙配置：{p}")
 

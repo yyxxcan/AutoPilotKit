@@ -9334,6 +9334,45 @@ def _fmt_stop_summary(tag, unit, idx, total, done_ok, done_fail, pending,
             + "，".join(segs) + tail)
 
 
+# 失焦归因（一条龙监控用）：按「前台窗口归属」判，不看键鼠输入。
+# GetLastInputInfo 是系统全局输入计时，BetterGI 自己执行任务时一直在模拟点击/按键，
+# 会把它不停刷新，导致"1.5 秒内有输入"恒成立——据此判"人为切屏"必然误报
+# （实测 2026-12-30：日志写"人为切屏 3 次"，用户实际一次都没切）。
+# 归属口径：
+#   owner   = 本工具 / BetterGI 自己在跑，游戏被压到后面（最常见）
+#   desktop = 桌面或系统壳界面（BetterGI 切桌面、Win 键、搜索框等）
+#   app     = 其它应用（浏览器/微信/文件管理器…），这时才可能是用户自己在用电脑
+_FG_OWNER_EXES = (
+    "autopilotkit.exe", "python.exe", "pythonw.exe",
+    "bettergi.exe", "genshinimpacttool.exe",
+    "snap.hutao.remastered.exe", "snap.hutao.remastered.fulltrust.exe",
+    "teyvatguide.exe",
+)
+_FG_DESKTOP_EXES = (
+    "explorer.exe", "searchapp.exe",
+    "startmenuexperiencehost.exe", "shellexperiencehost.exe",
+    "textinputhost.exe", "applicationframehost.exe",
+)
+
+
+def _fg_owner_kind(info):
+    """按前台窗口归属归类失焦原因，返回 owner / desktop / app。
+
+    info: _foreground_info() 的返回（含 exe / hwnd）。exe 为空时按 app 处理，
+    宁可少报"程序性"，也不把真正的外部应用吞掉。
+    """
+    try:
+        exe = (info or {}).get("exe") or ""
+        exe_l = exe.lower()
+        if exe_l in _FG_OWNER_EXES:
+            return "owner"
+        if exe_l in _FG_DESKTOP_EXES:
+            return "desktop"
+        return "app"
+    except Exception:
+        return "app"
+
+
 def monitor_bettergi_log(date_str, timeout_sec, log_func, stop_event=None,
                          log_dir=None, keywords=(), baseline=None,
                          stall_sec=120, expect_od_config="",
@@ -9341,7 +9380,8 @@ def monitor_bettergi_log(date_str, timeout_sec, log_func, stop_event=None,
                          pause_event=None, hang_state=None, hang_cpu_min=0.2,
                          hang_story_sec=1800, hang_freeze_sec=90, hang_freeze_frames=4,
                          hang_start_grace=120, hang_frame=True,
-                         hang_act_sim=0.80, hang_free_sim=0.95):
+                         hang_act_sim=0.80, hang_free_sim=0.95,
+                         focus_retry=False):
     """监控 BetterGI 运行日志：在超时内出现全部 keywords 即返回 True。
 
     支持"配置组 xxx 执行结束"（keyword="执行结束"）、"进入主界面"（keyword="进入主界面"）
@@ -9404,6 +9444,16 @@ def monitor_bettergi_log(date_str, timeout_sec, log_func, stop_event=None,
     期间不计卡死时长，满足用户「暂停/停止不算卡死」的要求。
     hang_state: 可选，dict。命中执行期卡死时写入 {"hang": True, "silent_sec": N}，
     供调用方区分「卡死」与其它失败，避免误触发重启。
+
+    focus_retry: 焦点异常重跑判据（默认 False，仅一条龙直连路径显式开启）。
+    BetterGI 每个任务开跑前校验前台窗口，不是原神就每秒刷「不是原神，暂停」并原地
+    空等；等不到焦点时任务直接抛「当前获取焦点的窗口不是原神」异常，被 BetterGI
+    判成「任务结束」后进入下一个任务——任务其实一行没跑，属于静默跳过（实测
+    2026-12-30 不高兴账号：焦点丢失 133 秒，邮件任务因此被跳过）。
+    开启后：日志出现该焦点异常行，即视为本次一条龙有任务未真正执行，写
+    hang_state["focus_lost"]=True 并返回 False，由调用方关闭 BetterGI、把游戏
+    切回前台后重新下发同一任务。用户主动取消（停止快捷键/任务被取消）不计入，
+    避免把人的操作误判成故障反复重跑。
     """
     log_func = log_func or (lambda *_: None)
     log_dir = log_dir or _bettergi_log_dir()
@@ -9496,7 +9546,12 @@ def monitor_bettergi_log(date_str, timeout_sec, log_func, stop_event=None,
     _fg_sample_at = 0.0     # 上次前台采样时间（2s 节流）
     _blur_since = 0.0       # 当前这轮失焦的起点（0 表示游戏在前台）
     blur_count = 0          # 失焦次数
-    blur_human = 0          # 其中判定为人为切屏的次数
+    blur_owner = 0          # 其中前台是本工具 / BetterGI 自身
+    blur_desktop = 0        # 其中前台是桌面 / 系统壳界面
+    blur_app = 0            # 其中前台是其它应用（才可能是用户自己在用电脑）
+    focus_err_lines = 0     # 焦点异常行数（「当前获取焦点的窗口不是原神」）
+    focus_err_why = ""      # 最近一条焦点异常原文（重跑提示用）
+    user_cancel = False     # 用户按 BetterGI 停止热键 / 取消任务：不算故障，不重跑
     blur_total = 0          # 累计失焦秒数
     # 只读新增日志：起点优先用调用方启动前采集的 baseline（防止启动后到监控开始之间
     # 写出的开始标志被跳过，进而误判"参数未生效"），
@@ -9537,6 +9592,19 @@ def monitor_bettergi_log(date_str, timeout_sec, log_func, stop_event=None,
                                 if ordered_done and onedragon_done_line and "任务结束" in line:
                                     seen.add("任务结束")
                                 if ordered_done:
+                                    # 焦点异常自证：BetterGI 明确写出「当前获取焦点的窗口
+                                    # 不是原神」，说明该任务是拿不到焦点时被结束的，任务一行
+                                    # 没跑（BetterGI 会判「任务结束」后直接跳到下一项）。
+                                    # 由调用方按 focus_retry 判本次无效并重跑。
+                                    if "当前获取焦点的窗口不是原神" in line:
+                                        focus_err_lines += 1
+                                        if not focus_err_why:
+                                            focus_err_why = line.strip()[:160]
+                                    # 用户主动取消：BetterGI 停止热键 / 任务被取消 / 任务中断。
+                                    # 这是人的操作，不能算焦点故障，否则会替用户反复重跑。
+                                    if ("停止快捷键" in line or "任务被取消" in line
+                                            or "任务中断" in line):
+                                        user_cancel = True
                                     # 静默记录内嵌配置组完成情况：只在停止时做汇总，不逐条打印
                                     if "执行结束" in line and len(od_done_groups) < 50:
                                         _m_g = _re.search(r'配置组\s*"([^"]+)"\s*执行结束', line)
@@ -9635,18 +9703,23 @@ def monitor_bettergi_log(date_str, timeout_sec, log_func, stop_event=None,
                                 _blur_since = 0.0
                                 log_func("info", f"[BetterGI] 已切回原神前台，本次失焦 {_dur} 秒"
                                                  "（一条龙监控未中断）")
-                        elif _fg_exe == "bettergi.exe":
-                            # BetterGI 自身窗口（遮罩/主界面）盖上来，不算用户切走
-                            pass
                         elif not _blur_since:
                             _blur_since = _now_fg
                             blur_count += 1
-                            if _fg.get("human"):
-                                blur_human += 1
-                                _why = "检测到人为切屏"
+                            # 归因按「前台归属」判，不再用 GetLastInputInfo：
+                            # BetterGI 执行任务时一直在模拟键鼠，会刷新全局输入计时，
+                            # 「1.5 秒内有输入」恒成立，据此判人为切屏必然误报。
+                            _kind = _fg_owner_kind(_fg)
+                            if _kind == "owner":
+                                blur_owner += 1
+                                _why = "原神失焦：前台是本工具 / BetterGI 自身进程"
+                            elif _kind == "desktop":
+                                blur_desktop += 1
+                                _why = "原神失焦：前台是桌面 / 系统界面（多为 BetterGI 自行切屏）"
                             else:
-                                _why = "原神失焦（无近期键鼠输入，疑似程序抢前台）"
-                            log_func("info", f"[BetterGI] {_why}：前台 {_fg_exe or '未知'}，"
+                                blur_app += 1
+                                _why = "原神失焦：前台是其它应用"
+                            log_func("info", f"[BetterGI] {_why}：{_fg_exe or '未知'}，"
                                              "一条龙继续监控，不做任何窗口干预")
             # —— 静默应对（一条龙）：只看启动，不干预执行过程 ——
             # 一条龙的唯一关注点：有没有启动执行。未启动（参数没被受理）会静默空转，
@@ -9860,8 +9933,24 @@ def monitor_bettergi_log(date_str, timeout_sec, log_func, stop_event=None,
                     if blur_count:
                         _tail = int(_time.time() - _blur_since) if _blur_since else 0
                         log_func("info", f"[BetterGI] 一条龙期间原神失焦 {blur_count} 次、累计 "
-                                         f"{blur_total + _tail} 秒（其中人为切屏 {blur_human} 次）"
+                                         f"{blur_total + _tail} 秒（自身进程 {blur_owner} 次、"
+                                         f"桌面/系统界面 {blur_desktop} 次、其它应用 {blur_app} 次）"
                                          + ("，结束时仍处于失焦状态" if _blur_since else ""))
+                    # —— 焦点异常：本次有任务没真正执行，判无效交由调用方重跑 ——
+                    # 日志出现了「当前获取焦点的窗口不是原神」= BetterGI 拿不到焦点就把
+                    # 该任务判成「任务结束」，任务一行没跑。这种缺口靠事后拉回前台补不了，
+                    # 只能重新下发同一任务（2026-12-30 不高兴账号实测：邮件任务被这样跳过）。
+                    # 用户主动取消（停止热键/取消任务）不计入，避免替人反复重跑。
+                    if focus_retry and focus_err_lines > 0 and not user_cancel:
+                        log_func("warn", f"[BetterGI] 检测到焦点异常 {focus_err_lines} 次"
+                                         f"（{focus_err_why}），该任务是在拿不到焦点时被结束的，"
+                                         "本项实际未执行；判定本次一条龙有缺口，交由上层重跑")
+                        if hang_state is not None:
+                            hang_state["focus_lost"] = True
+                            hang_state["focus_lines"] = int(focus_err_lines)
+                            hang_state["focus_why"] = focus_err_why
+                        _log_od_cost(False)
+                        return False
                 else:
                     log_func("ok", f"[BetterGI] 已确认关键词：{'、'.join(seen)}")
                 _log_od_cost(True)
@@ -9881,8 +9970,14 @@ def monitor_bettergi_log(date_str, timeout_sec, log_func, stop_event=None,
     if blur_count:
         _tail = int(_time.time() - _blur_since) if _blur_since else 0
         log_func("warn", f"[BetterGI] 一条龙期间原神失焦 {blur_count} 次、累计 {blur_total + _tail} 秒"
-                         f"（其中人为切屏 {blur_human} 次）"
+                         f"（自身进程 {blur_owner} 次、桌面/系统界面 {blur_desktop} 次、"
+                         f"其它应用 {blur_app} 次）"
                          + ("，当前仍处于失焦状态" if _blur_since else ""))
+    # 超时退出时也把焦点缺口交出去：任务没执行完，重跑一次可能就补上了
+    if focus_retry and focus_err_lines > 0 and not user_cancel and hang_state is not None:
+        hang_state["focus_lost"] = True
+        hang_state["focus_lines"] = int(focus_err_lines)
+        hang_state["focus_why"] = focus_err_why
     log_func("warn", f"[BetterGI] 等待超时（最多 {timeout_sec} 秒），条件仍未满足"
                      f"{'：' + '、'.join(set(keywords) - seen) if keywords else '（进程未退出）'}")
     _log_od_cost(False)
@@ -13122,19 +13217,67 @@ class SchedGroupWorker(BaseWorker):
             # 一条龙『前』调度组：账号级 before==前 时先跑组，再跑一条龙
             self._run_od_side_groups(gi_exe, date_str, name, task, groups, "前",
                                      close_game=False, close_bettergi=False)
-            _log("info", f"启动 BetterGI 执行一条龙：{onedragon}...")
-            _od_base = _log_snapshot(_bettergi_log_dir(), date_str)
-            pid = start_bettergi_onedragon(gi_exe, onedragon)
-            if not pid:
-                _log("err", "BetterGI 一条龙启动失败")
-                ok = False
-            else:
+            # ── 焦点异常重跑 ─────────────────────────────────────────────
+            # 一条龙启动后前台可能落在桌面 / BetterGI 自身：本工具先关掉自动登录用的
+            # 那次 BetterGI，再带 --startOneDragon 重启，这一关一开之间没有谁去接焦点，
+            # 游戏就被压到后面。此时 BetterGI 每个任务都在「不是原神，暂停」空等，等不
+            # 到就直接抛「当前获取焦点的窗口不是原神」把任务判成「任务结束」跳过——
+            # 任务一行没跑。这种缺口事后拉回前台补不了，只能重跑。
+            # 实测 2026-12-30 不高兴账号：焦点丢失 133 秒，邮件任务被跳过。
+            _od_retry_max = max(0, int(self.cfg.get("onedragon_hang_restart_max", 2) or 0))
+            ok = False
+            _od_started = False
+            for _try_idx in range(0, _od_retry_max + 1):
+                if stop.is_set():
+                    _log("warn", "[焦点] 已手动停止，不再重跑")
+                    break
+                _focus_state = {}
+                _od_base = _log_snapshot(_bettergi_log_dir(), date_str)
+                _log("info", f"启动 BetterGI 执行一条龙：{onedragon}..."
+                             + (f"（第 {_try_idx + 1}/{_od_retry_max + 1} 次）" if _try_idx else ""))
+                pid = start_bettergi_onedragon(gi_exe, onedragon)
+                if not pid:
+                    _log("err", "BetterGI 一条龙启动失败")
+                    ok = False
+                    break
                 _log("info", f"BetterGI 进程号：{pid}")
+                _od_started = True
                 ok = monitor_bettergi_log(
                     date_str, timeout, lambda lv, t: self.emit_log(lv, t),
                     stop, keywords=("一条龙和配置组任务结束", "任务结束"),
-                    baseline=_od_base, expect_od_config=onedragon)
-                # 一条龙『后』调度组：收尾（关游戏/关 BetterGI）之前执行
+                    baseline=_od_base, expect_od_config=onedragon,
+                    focus_retry=True, hang_state=_focus_state)
+                if ok or stop.is_set():
+                    break
+                if not _focus_state.get("focus_lost"):
+                    break      # 非焦点异常（启动失败/超时等），沿用原有语义
+                if _try_idx >= _od_retry_max:
+                    _log("err", f"[焦点] 已重跑 {_od_retry_max} 次，仍有任务因焦点丢失被跳过，"
+                                "放弃自动重跑（不再循环）")
+                    break
+                _log("warn", f"[焦点] 第 {_try_idx + 1}/{_od_retry_max} 次重跑："
+                             f"本次命中 {_focus_state.get('focus_lines', 0)} 行焦点异常日志，"
+                             "先关闭 BetterGI、把游戏切回前台，再重新下发同一条一条龙")
+                try:
+                    kill_proc("BetterGI.exe")
+                except Exception as _e:
+                    _log("warn", f"[焦点] 关闭 BetterGI 异常：{_e}")
+                for _w in range(30):
+                    if stop.is_set() or not find_proc("BetterGI.exe"):
+                        break
+                    time.sleep(1)
+                # 重跑前置：把游戏还原并切回前台。焦点异常的直接成因就是前台落在
+                # 桌面 / BetterGI 自身，不先把游戏摆回前台，重跑会以同样方式再失败。
+                try:
+                    _unminimize_genshin_window()
+                    if not _restore_genshin_window():
+                        _log("warn", "[焦点] 重跑前切回游戏前台失败，仍继续重跑（可能再次失败）")
+                except Exception as _e:
+                    _log("warn", f"[焦点] 重跑前切回游戏前台出错：{_e}")
+            # 一条龙『后』调度组：收尾（关游戏/关 BetterGI）之前执行
+            if not _od_started:
+                _log("warn", "[焦点] 一条龙未能启动，跳过『后』调度组")
+            else:
                 self._run_od_side_groups(gi_exe, date_str, name, task, groups, "后",
                                          close_game=close_game,
                                          close_bettergi=close_bettergi)

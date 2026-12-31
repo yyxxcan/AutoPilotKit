@@ -46414,9 +46414,18 @@ class _StallWatchdog:
         self._threshold = threshold_ms / 1000.0
         self._beat = time.monotonic()
         self._last_report = 0.0
-        self._path = path or os.path.join(
-            str(getattr(_gbs, "_DATA_DIR", "") or os.environ.get("APPDATA", "")),
-            "stall.log")
+        # 卡顿日志按天分文件：旧实现是单文件一直追加，实测涨到 95 MB 还在写，
+        # 打开和排查都困难。改成 stall_YYYY-MM-DD.log，并按 7 天自动清理。
+        if path:
+            self._path_dir = os.path.dirname(str(path)) or "."
+            self._path_base = os.path.splitext(os.path.basename(str(path)))[0] or "stall"
+        else:
+            self._path_dir = str(getattr(_gbs, "_DATA_DIR", "")
+                                 or os.environ.get("APPDATA", "") or ".")
+            self._path_base = "stall"
+        self._path_day = ""
+        self._path = ""
+        self._ensure_path()
         # 无帧探针状态
         self._paint_beat = time.monotonic()
         self._paint_n = 0
@@ -46434,6 +46443,47 @@ class _StallWatchdog:
         self._nopaint_cnt = 0
         self._win = None
         self._probe = None
+
+    def _ensure_path(self):
+        """切到当天日志文件；换天时顺带清理过期文件。"""
+        day = time.strftime("%Y-%m-%d")
+        if day == self._path_day and self._path:
+            return
+        self._path_day = day
+        try:
+            os.makedirs(self._path_dir, exist_ok=True)
+        except Exception:
+            pass
+        self._path = os.path.join(self._path_dir, "%s_%s.log" % (self._path_base, day))
+        self._prune_stall_logs()
+
+    def _prune_stall_logs(self, keep_days=7):
+        """删 7 天前的卡顿日志；旧版单文件 stall.log 过期后一并清掉。"""
+        try:
+            cutoff = datetime.now().date() - timedelta(days=keep_days)
+            prefix = self._path_base + "_"
+            for name in os.listdir(self._path_dir):
+                if not (name.startswith(prefix) and name.lower().endswith(".log")):
+                    continue
+                ds = name[len(prefix):-4]
+                try:
+                    d = datetime.strptime(ds, "%Y-%m-%d").date()
+                except Exception:
+                    continue
+                if d < cutoff:
+                    try:
+                        os.remove(os.path.join(self._path_dir, name))
+                    except OSError:
+                        pass
+            legacy = os.path.join(self._path_dir, self._path_base + ".log")
+            if os.path.isfile(legacy):
+                try:
+                    if datetime.fromtimestamp(os.path.getmtime(legacy)).date() < cutoff:
+                        os.remove(legacy)
+                except OSError:
+                    pass
+        except Exception:
+            pass
 
     def _tick(self):
         self._beat = time.monotonic()
@@ -46549,6 +46599,7 @@ class _StallWatchdog:
             self._healing = False
 
     def _write(self, title, detail, main_id):
+        self._ensure_path()
         import traceback
         try:
             fr = sys._current_frames().get(main_id)

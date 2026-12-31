@@ -321,6 +321,12 @@ def _cfg_log(msg: str) -> None:
     try:
         _p = os.path.join(_DATA_DIR, "config_errors.log")
         with _CFG_LOG_LOCK:
+            try:
+                # 单文件限 1 MB：超了把旧的挤成 .old，避免再养出一个无上限的日志
+                if os.path.getsize(_p) > 1024 * 1024:
+                    os.replace(_p, _p + ".old")
+            except OSError:
+                pass
             with open(_p, "a", encoding="utf-8") as f:
                 f.write("%s  %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
     except Exception:
@@ -15832,6 +15838,20 @@ def wait_genshin_ready(log_func, stop_event, timeout_sec=300, on_window_appear=N
             shot.save(fp)
             _judge_shot_count += 1
             log_func(f"[进入判定] 诊断截图：{fp}")
+            # 顺手清掉 7 天前的诊断截图：它们只是校 UI 模板用的，留着只占空间
+            try:
+                _cut = time.time() - 7 * 86400
+                for _n in os.listdir(_judge_shot_dir):
+                    if not _n.lower().endswith(".png"):
+                        continue
+                    _f2 = os.path.join(_judge_shot_dir, _n)
+                    try:
+                        if os.path.getmtime(_f2) < _cut:
+                            os.remove(_f2)
+                    except OSError:
+                        pass
+            except OSError:
+                pass
             return True
         except Exception as e:
             log_func(f"[进入判定] 保存诊断截图失败：{e}")

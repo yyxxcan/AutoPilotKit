@@ -837,6 +837,32 @@ def write_sdk(blob: bytes) -> bool:
         return False
 
 
+def _prune_backups(keep=10):
+    """只保留最近 keep 份登录态备份。
+
+    每次切换账号都备份一份 .bin，实测能堆到 74 个文件 / 186 MB，
+    而用户真正会回退的只有最近几份。
+    """
+    try:
+        items = []
+        for n in os.listdir(_BAK_DIR):
+            if not n.lower().endswith(".bin"):
+                continue
+            p = os.path.join(_BAK_DIR, n)
+            try:
+                items.append((os.path.getmtime(p), p))
+            except OSError:
+                continue
+        items.sort(reverse=True)
+        for _mt, p in items[max(1, int(keep)):]:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+
 def backup_sdk() -> str:
     """备份当前登录态到 data/game_launch_backup/，返回备份文件路径（失败返回空）。"""
     blob = read_sdk()
@@ -848,6 +874,7 @@ def backup_sdk() -> str:
         path = os.path.join(_BAK_DIR, name)
         with open(path, "wb") as f:
             f.write(blob)
+        _prune_backups()
         return path
     except Exception:
         return ""

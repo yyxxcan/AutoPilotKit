@@ -19266,7 +19266,10 @@ class MainWindow(QMainWindow):
         self._engine_timer = QTimer(self)
         self._engine_timer.setInterval(1000)
         self._engine_timer.timeout.connect(self._sched_engine_tick)
-        self._engine_last_fire = {}      # {防重key: "done"} 同一天同一时间点只触发一次
+        # {防重key: "done"} 同一天同一时间点只触发一次；从磁盘恢复，
+        # 否则重启后当天已经跑过的任务会被再跑一遍。
+        self._engine_last_fire = self._engine_fire_load()
+        self._engine_fire_saved_at = 0.0
         self._engine_last_check = datetime.now()  # 时间跳跃检测锚点
         self._engine_worker = None       # 当前引擎触发的签到 worker（不占用首页 _home_worker）
         # 自动签到预热：引擎在窗口构建早期就启动，此时界面/账号数据尚未就绪，
@@ -19324,6 +19327,24 @@ class MainWindow(QMainWindow):
         """
         try:
             now = datetime.now()
+            # 队列看门狗：队列里还有任务、却一个执行线程都没有（某条路径异常没发
+            # finished），由每秒 tick 兜底接续，避免队列永久卡住。连续 5 秒空转才动手，
+            # 给刚启动的 worker 留出登记时间。
+            _q = getattr(self, "_launch_queue", None)
+            if _q:
+                if self._task_workers():
+                    self._launch_queue_idle_since = 0.0
+                else:
+                    _tq = time.time()
+                    if not getattr(self, "_launch_queue_idle_since", 0.0):
+                        self._launch_queue_idle_since = _tq
+                    elif _tq - self._launch_queue_idle_since > 5:
+                        self._launch_queue_idle_since = 0.0
+                        self._append_log("[排队] 队列长时间无任务在跑，自动接续下一项",
+                                         _gbs.LOG_COLORS["warn"])
+                        self._drain_launch_queue()
+            else:
+                self._launch_queue_idle_since = 0.0
             # 执行权门控：没有执行权（本体 + 仅分身执行）时只维持轮询，
             # 不消费任何到点任务，避免与分身实例重复触发同一份调度配置。
             # 手动点按钮触发的动作不受此限制，用户主动操作照常执行。
@@ -19341,8 +19362,58 @@ class MainWindow(QMainWindow):
             self._engine_check_auto_ck()
             self._engine_check_calls()
             self._engine_reschedule()
+            self._engine_fire_persist()
         except Exception as e:
             self._append_log(f"[调度] 引擎唤醒异常：{e}", _gbs.LOG_COLORS["err"])
+
+    def _engine_fire_path(self):
+        """已执行记录文件路径（放数据目录，跟配置一起）。"""
+        try:
+            return os.path.join(str(_gbs._DATA_DIR), "engine_fired.json")
+        except Exception:
+            return ""
+
+    def _engine_fire_load(self):
+        """加载已执行记录，只保留今天和昨天。
+
+        防重 key 里带日期（如 xxx|2026-12-31），跨天的旧 key 直接丢掉，
+        文件不会越积越大。读失败按空表继续，不影响启动。
+        """
+        p = self._engine_fire_path()
+        data = {}
+        if p:
+            try:
+                data = _gbs._load_json_recover(p, {}, "引擎已执行记录")[0]
+            except Exception:
+                data = {}
+        if not isinstance(data, dict):
+            return {}
+        today = datetime.now().date()
+        keep = (today.strftime("%Y-%m-%d"),
+                datetime.fromordinal(today.toordinal() - 1).strftime("%Y-%m-%d"))
+        out = {}
+        for k, v in data.items():
+            if not isinstance(k, str) or v != "done":
+                continue
+            if not any(d in k for d in keep):
+                continue
+            out[k] = "done"
+        return out
+
+    def _engine_fire_persist(self, force=False):
+        """把已执行记录写盘（10 秒节流）。写失败不影响调度本身。"""
+        p = self._engine_fire_path()
+        if not p:
+            return
+        now = time.time()
+        if not force and now - float(getattr(self, "_engine_fire_saved_at", 0) or 0) < 10:
+            return
+        self._engine_fire_saved_at = now
+        try:
+            _gbs._save_json_safe(p, dict(self._engine_last_fire or {}),
+                                 "引擎已执行记录", backup=False)
+        except Exception:
+            pass
 
     def _engine_reschedule(self):
         """把 timer 精确调度到最近触发点（HH:MM:00.000），最多 30 秒兜底轮询。

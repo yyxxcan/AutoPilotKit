@@ -2610,8 +2610,23 @@ class NotesWorker(BaseWorker):
             poll_sec = max(60, poll_minutes * 60)
             self.emit_log("info",
                           f"[便签] 便签轮询已启动，每 {poll_minutes} 分钟检测一次")
+            fail_streak = 0
             while not self._stop_event.is_set():
-                self._poll_once(classify_note, NotesPoller, cfg)
+                # 单轮异常（网络抖动、接口字段变化、解析报错）只跳过本轮，
+                # 不再让整个轮询线程退出——否则界面看着还在跑，便签却永远不刷新了。
+                try:
+                    self._poll_once(classify_note, NotesPoller, cfg)
+                    if fail_streak:
+                        self.emit_log("info", "[便签] 便签检测已恢复正常")
+                    fail_streak = 0
+                except Exception as e:
+                    fail_streak += 1
+                    backoff = min(fail_streak, 5) * 60
+                    self.emit_log("warn",
+                                  f"[便签] 本轮检测出错（连续 {fail_streak} 次）：{e}；"
+                                  f"{backoff // 60} 分钟后重试，轮询继续")
+                    if self._stop_event.wait(backoff):
+                        break
                 if self._stop_event.wait(poll_sec):
                     break
             self.emit_log("info", "[便签] 便签轮询已停止")
@@ -9493,10 +9508,25 @@ def _parse_bettergi_log_time(line, date_str):
         return None
 
 
-def _log_file_paths(log_dir, date_str):
+def _log_file_paths(log_dir, date_str, include_next_day=False):
+    """按日期拼出 BetterGI 日志文件清单。
+
+    include_next_day：跨零点任务用。任务 23:50 起、00:10 结束，BetterGI 会把后半段
+    写进次日新建的日志文件，只按开始日期找文件就永远扫不到那段（焦点异常漏判）。
+    只加「次日」不加「前一日」：前一天的日志里早有历史焦点异常，读进来会误判。
+    """
     if not log_dir:
         return []
-    keys = {date_str.replace("-", ""), date_str}
+    keys = {str(date_str or "").replace("-", ""), str(date_str or "")}
+    if include_next_day:
+        try:
+            _d = datetime.strptime(str(date_str), "%Y-%m-%d")
+            _nxt = datetime.fromordinal(_d.toordinal() + 1).strftime("%Y-%m-%d")
+            keys.add(_nxt)
+            keys.add(_nxt.replace("-", ""))
+        except Exception:
+            pass
+    keys = {k for k in keys if k}
     files = []
     for k in keys:
         files += _glob.glob(os.path.join(log_dir, "*" + k + "*"))
@@ -9613,7 +9643,7 @@ def _scan_log_focus(log_dir, date_str, baseline=None, max_bytes=262144):
     """
     out = {"focus_lines": 0, "user_cancel": False, "why": ""}
     try:
-        paths = _log_file_paths(log_dir, date_str)
+        paths = _log_file_paths(log_dir, date_str, include_next_day=True)
     except Exception:
         return out
     for _p in paths:

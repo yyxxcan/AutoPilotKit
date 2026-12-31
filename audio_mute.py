@@ -200,7 +200,7 @@ def pids_of_process(names) -> set:
     for name in names:
         try:
             r = subprocess.run(["tasklist", "/FI", "IMAGENAME eq %s.exe" % name, "/FO", "CSV", "/NH"],
-                               capture_output=True, text=True, errors="ignore", timeout=15,
+                               capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=15,
                                creationflags=0x08000000)
             for line in (r.stdout or "").splitlines():
                 parts = [x.strip('"') for x in line.strip().split('","')]

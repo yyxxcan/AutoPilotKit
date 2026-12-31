@@ -546,7 +546,7 @@ def list_session_processes(sid: int) -> list:
     try:
         r = subprocess.run(
             ["tasklist", "/FI", "SESSION eq %d" % sid, "/FO", "CSV", "/NH"],
-            capture_output=True, text=True, errors="ignore", timeout=20,
+            capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=20,
             creationflags=0x08000000)
         for line in (r.stdout or "").splitlines():
             line = line.strip()
@@ -644,7 +644,7 @@ def _child_main_py_pids(sid: int) -> list:
             "ForEach-Object {{ $_.ProcessId }}"
         ).format(int(sid))
         r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
-                           capture_output=True, text=True, errors="ignore", timeout=20,
+                           capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=20,
                            creationflags=0x08000000)
         for line in (r.stdout or "").splitlines():
             s = line.strip()
@@ -666,7 +666,7 @@ def kill_session_processes(sid: int) -> tuple:
     try:
         r = subprocess.run(
             ["taskkill", "/F", "/T", "/FI", "SESSION eq %d" % sid],
-            capture_output=True, text=True, errors="ignore", timeout=30,
+            capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=30,
             creationflags=0x08000000)
         txt = ((r.stdout or "") + (r.stderr or "")).strip()
         return (r.returncode == 0), txt[:300]
@@ -807,7 +807,7 @@ def prune_autostart_in_session(sid, keep_pids=None) -> list:
         try:
             r = subprocess.run(
                 ["taskkill", "/F", "/PID", str(ipid)],
-                capture_output=True, text=True, errors="ignore", timeout=15,
+                capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=15,
                 creationflags=0x08000000)
             if r.returncode == 0:
                 out.append((str(name), ipid))
@@ -847,7 +847,7 @@ def run_task_in_session(task_name: str, sid: int) -> tuple:
         r = subprocess.run(
             ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps,
              "-task", str(task_name), "-sid", str(int(sid))],
-            capture_output=True, text=True, errors="ignore", timeout=60,
+            capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=60,
             creationflags=0x08000000)
     except Exception as e:
         return False, str(e)
@@ -896,7 +896,7 @@ def service_state(name: str) -> str:
     sc query 的 STATE 行格式为 `STATE : 4  RUNNING`，取末段才是状态名。
     """
     try:
-        r = subprocess.run(["sc", "query", name], capture_output=True, text=True,
+        r = subprocess.run(["sc", "query", name], capture_output=True, text=True, encoding="utf-8", errors="replace",
                            timeout=8, creationflags=0x08000000)
         for line in (r.stdout or "").splitlines():
             if line.strip().upper().startswith("STATE"):
@@ -6238,7 +6238,7 @@ class DesktopSessionPage(QWidget):
         cfg_ok, cfg_err = True, ""
         try:
             r0 = subprocess.run(["sc", "config", "TermService", "start=", "demand"],
-                                capture_output=True, text=True, errors="ignore",
+                                capture_output=True, text=True, encoding="utf-8", errors="ignore",
                                 timeout=20, creationflags=0x08000000)
             if r0.returncode != 0:
                 cfg_ok, cfg_err = False, (r0.stdout or r0.stderr or "").strip()
@@ -6247,7 +6247,7 @@ class DesktopSessionPage(QWidget):
         ok, err = False, ""
         try:
             r = subprocess.run(["net", "start", "TermService"], capture_output=True,
-                               text=True, errors="ignore", timeout=25,
+                               text=True, encoding="utf-8", errors="ignore", timeout=25,
                                creationflags=0x08000000)
             text = ((r.stdout or "") + (r.stderr or "")).strip()
             low = text.lower()
@@ -7543,7 +7543,7 @@ class DesktopSessionPage(QWidget):
             try:
                 c = subprocess.run(["schtasks", "/Create", "/TN", tn, "/TR", tr,
                                     "/SC", "ONCE", "/ST", "23:59", "/RL", "HIGHEST", "/IT", "/F"],
-                                   capture_output=True, text=True, timeout=25,
+                                   capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=25,
                                    creationflags=0x08000000)
                 if c.returncode != 0:
                     ok_all, msg = False, (c.stderr or c.stdout or "").strip()
@@ -7552,7 +7552,7 @@ class DesktopSessionPage(QWidget):
                     ok_run, why = run_task_in_session(tn, sid)
                     if not ok_run:
                         r = subprocess.run(["schtasks", "/Run", "/TN", tn],
-                                           capture_output=True, text=True, timeout=25,
+                                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=25,
                                            creationflags=0x08000000)
                         if r.returncode != 0:
                             ok_all, msg = False, (r.stderr or r.stdout or "").strip()
@@ -7563,7 +7563,7 @@ class DesktopSessionPage(QWidget):
             finally:
                 try:
                     subprocess.run(["schtasks", "/Delete", "/TN", tn, "/F"],
-                                   capture_output=True, text=True, timeout=15,
+                                   capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
                                    creationflags=0x08000000)
                 except Exception:
                     pass
@@ -7920,7 +7920,7 @@ def _proc_running(exe_name: str) -> bool:
         return False
     try:
         r = subprocess.run(["tasklist", "/FI", "IMAGENAME eq {}".format(exe_name), "/NH"],
-                           capture_output=True, text=True, timeout=10,
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
                            creationflags=0x08000000)
         return exe_name.lower() in (r.stdout or "").lower()
     except Exception:
@@ -7933,7 +7933,7 @@ def _pid_of_name(exe_name: str) -> int:
     try:
         r = subprocess.run(["tasklist", "/FI", "IMAGENAME eq {}".format(exe_name),
                             "/FO", "CSV", "/NH"],
-                           capture_output=True, text=True, timeout=10,
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
                            creationflags=0x08000000)
         for line in (r.stdout or "").splitlines():
             parts = [p.strip('"') for p in line.split('","')]

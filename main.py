@@ -19117,7 +19117,8 @@ class MainWindow(QMainWindow):
         try:
             subprocess.run(["shutdown", "/a"], capture_output=True,
                            creationflags=subprocess.CREATE_NO_WINDOW
-                           if hasattr(subprocess, "CREATE_NO_WINDOW") else 0)
+                           if hasattr(subprocess, "CREATE_NO_WINDOW") else 0,
+                           timeout=10)
         except Exception:
             pass
         self._shutdown_armed = False
@@ -20622,7 +20623,8 @@ class MainWindow(QMainWindow):
                 try:
                     subprocess.run(["shutdown", "/a"], capture_output=True,
                                creationflags=subprocess.CREATE_NO_WINDOW
-                               if hasattr(subprocess, "CREATE_NO_WINDOW") else 0)
+                               if hasattr(subprocess, "CREATE_NO_WINDOW") else 0,
+                               timeout=10)
                 except Exception:
                     pass
                 self._shutdown_armed = False
@@ -32490,7 +32492,7 @@ $r -join "`n"
                       "Write-Output $lnk.TargetPath")
             result = subprocess.run(
                 ["powershell", "-NoProfile", "-Command", ps_cmd],
-                capture_output=True, text=True, timeout=5,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
                 creationflags=subprocess.CREATE_NO_WINDOW
                 if hasattr(subprocess, "CREATE_NO_WINDOW") else 0)
             target = result.stdout.strip()
@@ -32505,7 +32507,7 @@ $r -join "`n"
         try:
             result = subprocess.run(
                 ["powershell", "-NoProfile", "-Command", script],
-                capture_output=True, text=True, timeout=timeout,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
                 creationflags=subprocess.CREATE_NO_WINDOW
                 if hasattr(subprocess, "CREATE_NO_WINDOW") else 0)
             return result.stdout.strip()

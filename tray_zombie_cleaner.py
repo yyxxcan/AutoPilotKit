@@ -952,7 +952,7 @@ def _explorer_running() -> bool:
     try:
         proc = subprocess.run(
             ["tasklist", "/fi", "imagename eq %s" % _EXE_NAME, "/nh"],
-            capture_output=True, text=True, timeout=15, creationflags=_NO_WINDOW)
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15, creationflags=_NO_WINDOW)
         return _EXE_NAME in (proc.stdout or "").lower()
     except Exception:
         return True      # 判断不了就保守认为在运行
@@ -1021,7 +1021,7 @@ def _backup_reg_export(dest_dir: str) -> Tuple[Optional[str], Optional[str]]:
     try:
         proc = subprocess.run(
             ["reg", "export", "HKEY_CURRENT_USER\\" + NOTIFY_ICON_SETTINGS, path, "/y"],
-            capture_output=True, text=True, timeout=30, creationflags=_NO_WINDOW)
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, creationflags=_NO_WINDOW)
     except Exception as exc:
         return None, "reg export 执行失败: %s" % exc
     if proc.returncode != 0 or not os.path.exists(path):

@@ -8465,7 +8465,7 @@ def find_proc(name):
     try:
         out = _subprocess.run(
             ["tasklist", "/FI", f"IMAGENAME eq {name}", "/FO", "CSV", "/NH"],
-            capture_output=True, text=True, timeout=10, **_no_window_kwargs())
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, **_no_window_kwargs())
         pids = []
         for line in out.stdout.strip().splitlines():
             parts = line.strip('"').split('","')
@@ -8738,12 +8738,12 @@ def kill_proc(name, log_func=None, stop_event=None, wait_exit=10, graceful=True,
     try:
         # 无 psutil：先发不带 /F 的关闭请求（等价于请各窗口 WM_CLOSE），再强杀兜底
         _subprocess.run(["taskkill", "/IM", name, "/T"],
-                        capture_output=True, text=True, timeout=20,
+                        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20,
                         **_no_window_kwargs())
         if close_grace > 0:
             _time.sleep(min(float(close_grace), 2.0))
         _subprocess.run(["taskkill", "/IM", name, "/T", "/F"],
-                        capture_output=True, text=True, timeout=20,
+                        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20,
                         **_no_window_kwargs())
         return True
     except Exception:
@@ -15668,7 +15668,7 @@ def wait_genshin_ready(log_func, stop_event, timeout_sec=300, on_window_appear=N
             try:
                 result = subprocess.run(
                     ['tasklist', '/fi', 'imagename eq YuanShen.exe', '/fo', 'csv', '/nh'],
-                    capture_output=True, text=True, timeout=5,
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
                     **_no_window_kwargs()
                 )
                 if 'YuanShen.exe' in result.stdout or 'GenshinImpact.exe' in result.stdout:

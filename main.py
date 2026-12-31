@@ -24662,6 +24662,16 @@ class MainWindow(QMainWindow):
         except Exception:
             od = {}
         od_inited = bool(_od_raw)
+        if od_inited:
+            # 已有模板的快照里，某字段当时留空（或还没有这个键）时界面就是
+            # 一片空白——即使全局预设已经填了值。典型踩坑：「进入秘境切换
+            # 的队伍名称」在分区预设里留空，导入后弹窗看不到队伍名，看着
+            # 像没导进去。这里按 空壳 → 全局值 补一次，让界面显示的就是
+            # 实际会生效的值。
+            try:
+                od = self._note_od_fill_defaults(od, preset_part)
+            except Exception:
+                pass
         if not od_inited:
             # 首次使用（模板为空）：用当前生效的全局默认基线预填可映射字段，
             # 其余留空表示「未设置」，落盘自动跳过，不会覆盖既有默认。
@@ -25377,6 +25387,87 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
+    def _note_od_fill_defaults(self, od, part=""):
+        """把模板里的空壳 / 缺失字段用「预设默认配置」补一次（界面回填用）。
+
+        为什么需要：分区预设与全局模板是各自一份快照。某个分区预设保存时，
+        若当时「进入秘境切换的队伍名称」还是空的，那份快照里就一直留空；
+        之后全局预设里填了队伍名，分区预设弹窗依然显示空白——看起来像
+        「导入没成功」，其实是快照里的空壳把全局值挡住了。
+
+        边界（刻意收窄，避免回填反过来改写行为了）：
+        - 只回填名称类字段（队伍 / 秘境 / 首领等），空即"未配置"的字段才补。
+          开关、序号、树脂阈值这类字段留空本身有语义（不选 / 不保留），
+          一律不动，否则会凭空开启任务。
+        - 只回填归属当前分区的字段，避免把 blessed 的秘境名灌进幽境危战
+          预设、再被反解污染其它分区。
+        - 只补空壳（None / 空串 / 空容器）与缺失键，已有值一律不动。
+        优先级：onedragon_defaults（界面在编辑的全量模板）> defaults 段历史值。
+        """
+        if not isinstance(od, dict):
+            return od
+        part = str(part or "").strip()
+        if not part:
+            # 全局模板自身就是最高优先级来源，回填没有意义
+            return od
+
+        def _blank(v):
+            if v is None:
+                return True
+            if isinstance(v, str):
+                return not v.strip()
+            if isinstance(v, (list, tuple, dict, set)):
+                return len(v) == 0
+            return False
+
+        # 名称类字段白名单：短键 -> 一条龙扁平键
+        _KEYMAP = {
+            ("leyline", "craft_country"): "CraftingBenchCountry",
+            ("blessed", "domain"): "DomainName",
+            ("blessed", "team"): "PartyName",
+            ("material", "domain"): "DomainName",
+            ("material", "team"): "PartyName",
+            ("abyss", "team"): "AutoBossTeamName",
+            ("abyss", "strategy"): "AutoBossStrategyName",
+            ("abyss", "boss"): "AutoBossName",
+        }
+        _NAMES = set(_KEYMAP.values())
+
+        def _belongs(key):
+            try:
+                return part in (getattr(_gbs, "_od_field_parts")(key) or ())
+            except Exception:
+                return False
+
+        src = {}
+        try:
+            _sec = (_gbs.note_defaults_cfg() or {}).get(part)
+        except Exception:
+            _sec = None
+        if isinstance(_sec, dict):
+            for (_p2, _k2), _ok in _KEYMAP.items():
+                if _p2 != part:
+                    continue
+                if _ok not in _NAMES or not _belongs(_ok):
+                    continue
+                _v2 = _sec.get(_k2)
+                if not _blank(_v2):
+                    src[_ok] = _v2
+        try:
+            for _k, _v in (_gbs.note_od_defaults() or {}).items():
+                if _k not in _NAMES or not _belongs(_k) or _blank(_v):
+                    continue
+                src[_k] = _v
+        except Exception:
+            pass
+
+        for _k, _v in src.items():
+            if _blank(_v) or not _belongs(_k):
+                continue
+            if _blank(od.get(_k)):
+                od[_k] = _v
+        return od
+
     def _note_od_apply_fields(self, od, raw, preset_part=""):
         """把一条龙配置原始字段按模板类型落到预设模板 od，返回 [(键, 旧值, 新值)]。
 
@@ -25771,17 +25862,56 @@ class MainWindow(QMainWindow):
                 raw = dict(_gbs.note_od_defaults() or {})
             except Exception:
                 raw = {}
+            # 旧 defaults 段（七分区短键）里可能留着全量模板没覆盖到的历史值：
+            # 只补模板里缺的/空壳的字段，不动模板已有的值。
+            try:
+                _base_cfg = _gbs.note_defaults_cfg() or {}
+            except Exception:
+                _base_cfg = {}
+            for _p2, _sec2 in (_base_cfg or {}).items():
+                if not isinstance(_sec2, dict):
+                    continue
+                try:
+                    _f2 = _gbs.note_section_to_od_fields(_p2, _sec2) or {}
+                except Exception:
+                    _f2 = {}
+                for _k2, _v2 in _f2.items():
+                    _cur2 = raw.get(_k2)
+                    if _cur2 is None or (isinstance(_cur2, str) and not _cur2.strip()):
+                        raw[_k2] = _v2
         elif _kind == "preset":
             try:
                 raw = dict(_gbs.note_part_preset(src, _part) or {})
             except Exception:
                 raw = {}
+            # 分区预设是「保存那一刻的快照」：预设里缺的字段、以及留成空壳的
+            # 字段，用该账号当前生效的分区配置补齐。否则「预设里没有、账号
+            # 配置里有」的字段（最常见是进入秘境切换的队伍名）永远复制不过
+            # 来，表现为「部分字段导入成功、部分没有导入」。
+            _fill = {}
+            try:
+                _one = _sec_cfg(src).get(_part)
+                if isinstance(_one, dict) and _one:
+                    # 账号级配置存的是分区短键（domain / team / resin…），与
+                    # 一条龙扁平字段（DomainName / PartyName…）不同名，直接
+                    # 喂给 _note_od_apply_fields 会一个字段都匹配不上。
+                    _fill = _gbs.note_section_to_od_fields(_part, _one) or {}
+            except Exception:
+                _fill = {}
             if not raw:
-                one = _sec_cfg(src).get(_part)
-                raw = dict(one) if isinstance(one, dict) else {}
+                raw = dict(_fill)
+            else:
+                for _k, _v in _fill.items():
+                    _cur = raw.get(_k)
+                    if _cur is None or (isinstance(_cur, str) and not _cur.strip()):
+                        raw[_k] = _v
         else:
             one = _sec_cfg(src).get(_part)
             raw = dict(one) if isinstance(one, dict) else {}
+            try:
+                raw = _gbs.note_section_to_od_fields(_part, raw) or raw
+            except Exception:
+                pass
         if not raw:
             QMessageBox.information(
                 dlg, "该配置为空",
@@ -42206,6 +42336,10 @@ class LogHistoryDlg:
     def __init__(self, parent, tag):
         self.tag = tag
         self.dlg, root = QInputDialog2._build_dlg(parent, "最近日志", width=680, resizable=True)
+        # 开窗尺寸给足：骨架默认按 sizeHint 开窗，日期列表与预览只剩三行高
+        # （72px），窗口下方还空一大块，观感被压扁
+        self.dlg.resize(760, 560)
+        self.dlg.setMinimumHeight(380)
         # 主体：左日期列表 + 右预览
         body = QHBoxLayout()
         body.setSpacing(10)
@@ -42219,7 +42353,9 @@ class LogHistoryDlg:
         self.preview.setStyleSheet(self._preview_qss())
         _link_widget_theme(self.preview, lambda: self.preview.setStyleSheet(self._preview_qss()))
         body.addWidget(self.preview, 1)
-        root.addLayout(body, 1)
+        # 主体 stretch 取大值：骨架显示时会往根部补一个 stretch=1 的占位，
+        # 与主体平分剩余高度，主体只拿到一半就把列表和预览压扁了
+        root.addLayout(body, 100)
         # 底部：关闭按钮（无边框弹窗需显式退出入口）
         row = QHBoxLayout()
         row.setContentsMargins(0, 4, 0, 0)

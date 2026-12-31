@@ -7349,6 +7349,45 @@ def _od_dict_to_sections(od):
     return out
 
 
+def note_section_to_od_fields(part, sec):
+    """把一个分区的账号级配置（短键 domain/team/resin…）转成一条龙扁平字段模板。
+
+    「复制导入配置」里以某账号的「让用配置分类」为源时，源数据是分区短键
+    结构（domain / team / weekly / sunday / resin / craft_country / tp /
+    strategy / boss），而落进预设模板走的是一条龙扁平字段名（DomainName /
+    PartyName / MinResinToKeep…）。两者不同名，直接拿短键去匹配会一个字段
+    都命中不了，表现为「导入 0 项」「秘境和队伍没复制过来」。这里按
+    _ONEDRAGON_NOTE_FIELDS 反查短键 → 扁平键，保证这类源也能复制。
+    """
+    if not isinstance(sec, dict) or not sec:
+        return {}
+    part = str(part or "").strip()
+    out = {}
+    for _p, key, od_key, typ in _ONEDRAGON_NOTE_FIELDS:
+        if _p != part or key not in sec:
+            continue
+        val = sec.get(key)
+        if typ is bool:
+            # 账号配置里的开关可能被历史版本存成字符串（"False" / "0"），
+            # 直接 bool(val) 会把它变成 True，这里按文本判定一次
+            if isinstance(val, bool):
+                out[od_key] = val
+            else:
+                out[od_key] = str(val).strip().lower() in (
+                    "true", "1", "yes", "y", "是", "开", "on")
+        else:
+            out[od_key] = _od_field_to_text(val)
+    # 领奖树脂保留：短键 resin → MinResinToKeep（material / leyline 共用同一字段）
+    if part in ("material", "leyline") and "resin" in sec:
+        try:
+            keep = int(float(sec.get("resin")))
+        except Exception:
+            keep = None
+        if keep is not None and keep >= 0:
+            out["MinResinToKeep"] = keep
+    return out
+
+
 def load_onedragon_note_sections(config_name, cfg=None):
     """读取 BetterGI 一条龙配置（OneDragon/<配置名>.json）并反解为智能便签分区。
 

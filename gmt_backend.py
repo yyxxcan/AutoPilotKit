@@ -3524,20 +3524,30 @@ class OnedragonTaskWorker(BaseWorker):
             # 启动前采集日志起点：等原神进程(最长180s)+sleep(5) 期间写出的
             # 「参数指定的一条龙配置」仍算增量，避免 stall 误判"参数未被接受"
             self._run_od_side_groups_auto(t, "前")
-            _od_base = _log_snapshot(_bettergi_log_dir(), log_date_str)
-            pid = start_bettergi_onedragon(gi_exe, config_name)
-            if not pid:
-                self.emit_log("err", "[自动化] BetterGI 启动失败，跳过该账号")
-                return False, ""
-            self.emit_log("info", f"BetterGI 进程号：{pid}")
-            if not wait_proc_appear(genshin_proc, 180, log1, self._stop_event):
-                self.emit_log("err", "[自动化] 等待原神进程超时，跳过该账号")
-                kill_proc("BetterGI.exe", graceful=True)
-                return False, ""
-            time.sleep(5)
-            ok = monitor_bettergi_log(log_date_str, self.timeout_sec, log2,
-                                      self._stop_event, keywords=("一条龙和配置组任务结束", "任务结束"),
-                                      baseline=_od_base, expect_od_config=config_name)
+            def _auto_od_start():
+                _p = start_bettergi_onedragon(gi_exe, config_name)
+                if not _p:
+                    self.emit_log("err", "[自动化] BetterGI 启动失败，跳过该账号")
+                    return 0
+                self.emit_log("info", f"BetterGI 进程号：{_p}")
+                if not wait_proc_appear(genshin_proc, 180, log1, self._stop_event):
+                    self.emit_log("err", "[自动化] 等待原神进程超时，跳过该账号")
+                    kill_proc("BetterGI.exe", graceful=True)
+                    return 0
+                time.sleep(5)
+                return _p
+
+            def _auto_od_monitor(_base):
+                return monitor_bettergi_log(log_date_str, self.timeout_sec, log2,
+                                            self._stop_event,
+                                            keywords=("一条龙和配置组任务结束", "任务结束"),
+                                            baseline=_base, expect_od_config=config_name)
+
+            ok, _af = _focus_retry_loop(
+                log2, self._stop_event, getattr(self, "cfg", None),
+                f"一条龙「{config_name}」", _auto_od_start, _auto_od_monitor, log_date_str)
+            if _af.get("retries"):
+                self.emit_log("info", f"[自动化] 焦点异常已自动重跑 {_af['retries']} 次")
             self._close_after_task(t, genshin_proc)
             return ok, ""
 
@@ -3694,21 +3704,32 @@ class OnedragonTaskWorker(BaseWorker):
                     self.emit_log("warn", "[衔接] 多次未识别到 UID，无法核验账号；"
                                           "沿用当前游戏登录态直接执行一条龙")
                     self._run_od_side_groups_auto(t, "前")
-                    _od_base = _log_snapshot(_bettergi_log_dir(), log_date_str)
-                    pid_h = start_bettergi_onedragon(gi_exe, config_name)
-                    if not pid_h:
-                        self.emit_log("err", "[自动化] BetterGI 启动失败，跳过该账号")
-                        return False, recognized
-                    self.emit_log("info", f"BetterGI 进程号：{pid_h}")
-                    if not wait_proc_appear(genshin_proc, 180, log1, self._stop_event):
-                        self.emit_log("err", "[自动化] 等待原神进程超时，跳过该账号")
-                        kill_proc("BetterGI.exe", graceful=True)
-                        return False, recognized
-                    time.sleep(5)
-                    ok = monitor_bettergi_log(log_date_str, self.timeout_sec, log2,
-                                              self._stop_event,
-                                              keywords=("一条龙和配置组任务结束", "任务结束"),
-                                              baseline=_od_base, expect_od_config=config_name)
+                    def _auto_od_start2():
+                        _p = start_bettergi_onedragon(gi_exe, config_name)
+                        if not _p:
+                            self.emit_log("err", "[自动化] BetterGI 启动失败，跳过该账号")
+                            return 0
+                        self.emit_log("info", f"BetterGI 进程号：{_p}")
+                        if not wait_proc_appear(genshin_proc, 180, log1, self._stop_event):
+                            self.emit_log("err", "[自动化] 等待原神进程超时，跳过该账号")
+                            kill_proc("BetterGI.exe", graceful=True)
+                            return 0
+                        time.sleep(5)
+                        return _p
+
+                    def _auto_od_monitor2(_base):
+                        return monitor_bettergi_log(
+                            log_date_str, self.timeout_sec, log2,
+                            self._stop_event,
+                            keywords=("一条龙和配置组任务结束", "任务结束"),
+                            baseline=_base, expect_od_config=config_name)
+
+                    ok, _af2 = _focus_retry_loop(
+                        log2, self._stop_event, getattr(self, "cfg", None),
+                        f"一条龙「{config_name}」", _auto_od_start2, _auto_od_monitor2,
+                        log_date_str)
+                    if _af2.get("retries"):
+                        self.emit_log("info", f"[自动化] 焦点异常已自动重跑 {_af2['retries']} 次")
                     self._close_after_task(t, genshin_proc)
                     return ok, recognized
                 # —— 分支 4'：从未识别到 UID（识别失败 ≠ 账号不符）—— 不切号，跳过该账号
@@ -3765,9 +3786,9 @@ class OnedragonTaskWorker(BaseWorker):
                         self.emit_log("err", f"[自动化] 启动调度组失败：{gi}")
                         continue
                     self.emit_log("info", f"BetterGI 进程号：{p}")
-                    group_ok = monitor_config_group(log_date_str, gi, self.timeout_sec,
-                                                    log2, self._stop_event,
-                                                    baseline=_grp_base)
+                    group_ok = _group_run_ok(log_date_str, gi, self.timeout_sec,
+                                             log2, self._stop_event,
+                                             baseline=_grp_base)
                     if not group_ok and not self._stop_event.is_set():
                         self.emit_log("warn", f"[自动化] 调度组 {gi} 本次启动失败，"
                                               "关闭 BetterGI 后重启重试（第 1 次）")
@@ -3776,6 +3797,7 @@ class OnedragonTaskWorker(BaseWorker):
                         except Exception:
                             pass
                         time.sleep(3)
+                        _refocus_before_retry(log2)
                         _grp_base = _log_snapshot(_bettergi_log_dir(), log_date_str)
                         _rp2 = start_bettergi_with_args(gi_exe, ["--startGroups", gi],
                                                         foreground_until=_fg_evt,
@@ -3785,9 +3807,9 @@ class OnedragonTaskWorker(BaseWorker):
                         else:
                             self.emit_log("info", f"[自动化] 已重启 BetterGI（进程号：{_rp2}），"
                                                   f"重新等待调度组 {gi}...")
-                            group_ok = monitor_config_group(log_date_str, gi, self.timeout_sec,
-                                                            log2, self._stop_event,
-                                                            baseline=_grp_base)
+                            group_ok = _group_run_ok(log_date_str, gi, self.timeout_sec,
+                                                     log2, self._stop_event,
+                                                     baseline=_grp_base)
                             if group_ok:
                                 self.emit_log("ok", f"[自动化] 调度组 {gi} 重启重试成功")
                     _fg_evt.set()
@@ -3804,16 +3826,27 @@ class OnedragonTaskWorker(BaseWorker):
                     return False, recognized
                 self.emit_log("info", "调度组切换完成，启动 BetterGI 执行一条龙...")
                 self._run_od_side_groups_auto(t, "前")
-                _od_base = _log_snapshot(_bettergi_log_dir(), log_date_str)
-                pid_s2 = start_bettergi_onedragon(gi_exe, config_name)
-                if not pid_s2:
-                    self.emit_log("err", "[自动化] BetterGI 一条龙启动失败，跳过该账号")
-                    kill_proc(genshin_proc, graceful=True)
-                    return False, recognized
-                self.emit_log("info", f"BetterGI 进程号：{pid_s2}")
-                ok = monitor_bettergi_log(log_date_str, self.timeout_sec, log2,
-                                          self._stop_event, keywords=("一条龙和配置组任务结束", "任务结束"),
-                                          baseline=_od_base, expect_od_config=config_name)
+                def _auto_od_start3():
+                    _p = start_bettergi_onedragon(gi_exe, config_name)
+                    if not _p:
+                        self.emit_log("err", "[自动化] BetterGI 一条龙启动失败，跳过该账号")
+                        kill_proc(genshin_proc, graceful=True)
+                        return 0
+                    self.emit_log("info", f"BetterGI 进程号：{_p}")
+                    return _p
+
+                def _auto_od_monitor3(_base):
+                    return monitor_bettergi_log(log_date_str, self.timeout_sec, log2,
+                                                self._stop_event,
+                                                keywords=("一条龙和配置组任务结束", "任务结束"),
+                                                baseline=_base, expect_od_config=config_name)
+
+                ok, _af3 = _focus_retry_loop(
+                    log2, self._stop_event, getattr(self, "cfg", None),
+                    f"一条龙「{config_name}」", _auto_od_start3, _auto_od_monitor3,
+                    log_date_str)
+                if _af3.get("retries"):
+                    self.emit_log("info", f"[自动化] 焦点异常已自动重跑 {_af3['retries']} 次")
                 self._close_after_task(t, genshin_proc)
                 return ok, recognized
             else:
@@ -3894,9 +3927,43 @@ class OnedragonTaskWorker(BaseWorker):
                     return False, recognized
 
         # —— 汇合：UID 匹配分支 / 切换成功分支 共用一条龙监控与收尾 ——
-        ok = monitor_bettergi_log(log_date_str, self.timeout_sec, log2,
-                                  self._stop_event, keywords=("一条龙和配置组任务结束", "任务结束"),
-                                  baseline=_od_base, expect_od_config=config_name)
+        # 焦点异常（任务被跳过）判本次无效：重跑前把游戏切回前台，重新下发同一条一条龙。
+        _od_retry_max = max(0, int((getattr(self, "cfg", None) or {})
+                                   .get("onedragon_hang_restart_max", 2) or 0))
+        ok = False
+        for _ri in range(0, _od_retry_max + 1):
+            if self._stop_event.is_set():
+                break
+            if _ri:
+                _od_base = _log_snapshot(_bettergi_log_dir(), log_date_str)
+                _p2 = start_bettergi_onedragon(gi_exe, config_name)
+                if not _p2:
+                    self.emit_log("err", "[自动化] 一条龙重跑启动失败，放弃重跑")
+                    break
+                self.emit_log("info", f"BetterGI 进程号：{_p2}")
+                if not self._wait_pausable(3):
+                    break
+            ok = monitor_bettergi_log(log_date_str, self.timeout_sec, log2,
+                                      self._stop_event,
+                                      keywords=("一条龙和配置组任务结束", "任务结束"),
+                                      baseline=_od_base, expect_od_config=config_name)
+            _fv = _scan_log_focus(_bettergi_log_dir(), log_date_str, _od_base)
+            _hole = (_fv["focus_lines"] > 0 and not _fv["user_cancel"]
+                     and not self._stop_event.is_set())
+            if _hole:
+                self.emit_log("warn", f"[焦点] 一条龙出现 {_fv['focus_lines']} 行焦点异常"
+                                      f"（{_fv['why']}）：有任务是在拿不到焦点时被结束的，"
+                                      "实际没执行")
+            if not _hole:
+                break
+            if _ri >= _od_retry_max:
+                self.emit_log("err", f"[焦点] 一条龙已重跑 {_od_retry_max} 次，仍有任务因"
+                                     "焦点丢失被跳过，放弃自动重跑（不再循环）")
+                ok = False
+                break
+            self.emit_log("warn", f"[焦点] 第 {_ri + 1}/{_od_retry_max} 次重跑一条龙："
+                                  "先关闭 BetterGI、把游戏切回前台，再重新下发同一条一条龙")
+            _focus_retry_prep(log2, self._stop_event)
         self._close_after_task(t, genshin_proc)
         return ok, recognized
 
@@ -6167,21 +6234,33 @@ def run_note_groups(account_name, config_name, phase, gi_exe,
             if find_proc("BetterGI.exe"):
                 kill_proc("BetterGI.exe", graceful=True)
                 time.sleep(2)
-            _restore_genshin_window()
-            time.sleep(0.5)
             log_date = datetime.now().strftime("%Y-%m-%d")
-            base = _log_snapshot(_bettergi_log_dir(), log_date)
-            fg_evt = threading.Event()
-            p = start_bettergi_with_args(gi_exe, ["--startGroups", group],
-                                         foreground_until=fg_evt,
-                                         log_func=lambda m: _lg(m, "info"))
-            if not p:
-                _lg(f"[便签/{part}] 启动调度组失败：{group}", "err")
-                continue
-            ok = monitor_config_group(log_date, group, timeout_sec,
-                                      lambda m: _lg(m, "info"), stop_event,
-                                      baseline=base)
-            fg_evt.set()
+            _fg_box = []
+
+            def _note_start(_g=group):
+                # 启动前先把游戏摆回前台：失焦时组会空等主界面判定，跑起来也会被跳过
+                _ev = threading.Event()
+                _fg_box.append(_ev)
+                _restore_genshin_window()
+                time.sleep(0.5)
+                return start_bettergi_with_args(gi_exe, ["--startGroups", _g],
+                                                foreground_until=_ev,
+                                                log_func=lambda m: _lg(m, "info"))
+
+            def _note_monitor(_base, _g=group):
+                try:
+                    return monitor_config_group(log_date, _g, timeout_sec,
+                                                lambda m: _lg(m, "info"), stop_event,
+                                                baseline=_base)
+                finally:
+                    while _fg_box:
+                        _fg_box.pop().set()
+
+            ok, _nf = _focus_retry_loop(
+                lambda lv, t: _lg(t, lv), stop_event, None,
+                f"便签调度组「{group}」", _note_start, _note_monitor, log_date)
+            if _nf.get("retries"):
+                _lg(f"[便签/{part}] 焦点异常已自动重跑 {_nf['retries']} 次", "info")
             kill_proc("BetterGI.exe", graceful=True)
             time.sleep(2)
             done.append((part, group, bool(ok)))
@@ -9373,6 +9452,155 @@ def _fg_owner_kind(info):
         return "app"
 
 
+
+# ── 焦点异常判无效重跑：所有任务执行入口共用 ──────────────────────────────
+# BetterGI 每个任务开跑前校验前台窗口：不是原神就每秒刷「不是原神，暂停」原地空等，
+# 等不到就抛「当前获取焦点的窗口不是原神」把该任务判成「任务结束」后跳到下一项——
+# 任务一行没跑，属于静默跳过。事后把窗口拉回前台补不了，只能重新下发同一任务。
+# 2026-12-30 不高兴账号实测：焦点丢失 133 秒，邮件任务被这样跳过。
+#
+# 判定放在执行结束后独立扫日志：一条龙 / 调度组整体「完成」了也可能夹着被跳过的
+# 任务，只看 monitor 返回值（ok=True）会把这种"成功但缺项"漏掉。
+_FOCUS_ERR_MARK = "当前获取焦点的窗口不是原神"
+_USER_CANCEL_MARKS = ("停止快捷键", "任务被取消", "任务中断")
+
+
+def _scan_log_focus(log_dir, date_str, baseline=None, max_bytes=262144):
+    """扫描本次任务新增日志，统计焦点异常行数与用户主动取消。
+
+    返回 {"focus_lines": 异常行数, "user_cancel": 是否人工取消, "why": 首条异常原文}
+    baseline: {日志路径: 起始字节}（_log_snapshot 的返回值）。不给则读文件尾部。
+    """
+    out = {"focus_lines": 0, "user_cancel": False, "why": ""}
+    try:
+        paths = _log_file_paths(log_dir, date_str)
+    except Exception:
+        return out
+    for _p in paths:
+        try:
+            _base = int((baseline or {}).get(_p, 0) or 0)
+            _size = os.path.getsize(_p)
+            if _size <= _base:
+                continue
+            _start = _base if _base > 0 else max(0, _size - max_bytes)
+            if _size - _start > max_bytes:
+                _start = _size - max_bytes
+            with open(_p, "r", encoding="utf-8", errors="ignore") as _f:
+                _f.seek(_start)
+                _text = _f.read(max_bytes * 4)
+        except Exception:
+            continue
+        for _line in _text.splitlines():
+            if _FOCUS_ERR_MARK in _line:
+                out["focus_lines"] += 1
+                if not out["why"]:
+                    out["why"] = _line.strip()[:160]
+            elif any(_m in _line for _m in _USER_CANCEL_MARKS):
+                out["user_cancel"] = True
+    return out
+
+
+def _focus_retry_prep(log_func, stop_event, wait_sec=30):
+    """焦点异常重跑前的准备：关掉 BetterGI 并等它退出，再把游戏还原切回前台。
+
+    只做这一次，不做持续守护——任务跑着的时候用户可能在这台电脑上做别的事，
+    持续抢焦点会打断人。不先把焦点摆回游戏，重跑会以同样方式再失败一次。
+    """
+    try:
+        kill_proc("BetterGI.exe")
+    except Exception as _e:
+        log_func("warn", f"[焦点] 关闭 BetterGI 异常：{_e}")
+    for _ in range(max(0, int(wait_sec))):
+        if (stop_event is not None and stop_event.is_set()) or not find_proc("BetterGI.exe"):
+            break
+        time.sleep(1)
+    _refocus_before_retry(log_func)
+
+
+def _refocus_before_retry(log_func):
+    """重跑 / 重试前把游戏摆回前台——焦点异常的直接成因就是前台不在游戏。"""
+    try:
+        _unminimize_genshin_window()
+        if not _restore_genshin_window():
+            log_func("warn", "[焦点] 重试前切回游戏前台未成功，仍继续重试（可能再次失败）")
+    except Exception as _e:
+        log_func("warn", f"[焦点] 重试前切回游戏前台出错：{_e}")
+
+
+def _group_run_ok(date_str, group_name, timeout_sec, log_func, stop_event=None,
+                  log_dir=None, baseline=None, refocus="passive"):
+    """等调度组完成，并把「任务被焦点异常跳过」一并判为未完成。
+
+    调度组里是多个任务，其中某个在拿不到焦点时会被 BetterGI 判「任务结束」直接跳过，
+    而组照样写出「执行结束」——只看完成标志会把这种缺项当成功。
+    这里在做完完成判定后独立扫本次日志，命中焦点异常即返回 False，交调用方重试。
+    """
+    _ok = monitor_config_group(date_str, group_name, timeout_sec, log_func, stop_event,
+                               log_dir=log_dir, baseline=baseline, refocus=refocus)
+    _d = log_dir or _bettergi_log_dir()
+    _f = _scan_log_focus(_d, date_str, baseline)
+    if _f["focus_lines"] > 0 and not _f["user_cancel"]:
+        log_func("warn", f"[焦点] 调度组「{group_name}」出现 {_f['focus_lines']} 行焦点异常"
+                         f"（{_f['why']}）：有任务是在拿不到焦点时被结束的，实际没执行")
+        return False
+    return bool(_ok)
+
+
+def _focus_retry_loop(log_func, stop_event, cfg, kind, start_fn, monitor_fn,
+                      date_str, log_dir=None, max_retry=None):
+    """通用「执行任务 + 焦点异常重跑」闭环，覆盖一条龙与调度组。
+
+    start_fn()     -> 启动任务，返回假值表示启动失败
+    monitor_fn(base) -> 监控任务，返回 True 表示监控视角下已完成；
+                        base 是本轮启动前的日志基线，传给监控函数可覆盖
+                        「启动到开始监控」之间的日志（如一条龙开始标志）
+    kind         -> 日志里的任务名（如「一条龙」「调度组「晶蝶」」）
+
+    每轮在启动前采集日志基线，执行完独立扫日志：命中焦点异常且用户没主动取消，
+    就判本次有任务被跳过 → 关 BetterGI、把游戏切回前台、重新下发同一任务。
+    次数上限沿用 onedragon_hang_restart_max（默认 2）；到顶仍命中则返回 False。
+
+    返回 (ok, state)。state 含 focus_lines / user_cancel / why / retries。
+    """
+    if max_retry is None:
+        max_retry = max(0, int((cfg or {}).get("onedragon_hang_restart_max", 2) or 0))
+    _dir = log_dir if log_dir is not None else _bettergi_log_dir(cfg)
+    state = {"focus_lines": 0, "user_cancel": False, "why": "", "retries": 0}
+    ok = False
+    for _idx in range(0, max_retry + 1):
+        if stop_event is not None and stop_event.is_set():
+            if _idx:
+                log_func("warn", f"[焦点] {kind}：已手动停止，不再重跑")
+            break
+        if _idx:
+            log_func("warn", f"[焦点] 第 {_idx}/{max_retry} 次重跑 {kind}："
+                             f"上一轮命中 {state['focus_lines']} 行焦点异常日志，"
+                             "先关闭 BetterGI、把游戏切回前台，再重新下发同一任务")
+            _focus_retry_prep(log_func, stop_event)
+            if stop_event is not None and stop_event.is_set():
+                break
+        _base = _log_snapshot(_dir, date_str)
+        if not start_fn():
+            ok = False
+            break
+        ok = bool(monitor_fn(_base))
+        _v = _scan_log_focus(_dir, date_str, _base)
+        state.update(_v)
+        state["retries"] = _idx
+        _hole = _v["focus_lines"] > 0 and not _v["user_cancel"]
+        if not _hole:
+            break
+        log_func("warn", f"[焦点] {kind} 出现 {_v['focus_lines']} 行焦点异常"
+                         f"（{_v['why']}）：有任务是在拿不到焦点时被结束的，实际没执行")
+        if _idx >= max_retry:
+            log_func("err", f"[焦点] {kind} 已重跑 {max_retry} 次，仍有任务因焦点丢失被跳过，"
+                            "放弃自动重跑（不再循环）")
+            ok = False
+            break
+    return ok, state
+
+
+
 def monitor_bettergi_log(date_str, timeout_sec, log_func, stop_event=None,
                          log_dir=None, keywords=(), baseline=None,
                          stall_sec=120, expect_od_config="",
@@ -12193,27 +12421,36 @@ class SchedGroupWorker(BaseWorker):
             if not self._wait_allow():
                 return False
             self.emit_log("info", f"[调度器] 启动 BetterGI 执行调度组：{g}...")
-            # 单实例：上一组执行完 BetterGI 仍驻留，带参启动会被互斥量拦截、参数不转发，
-            # 组不执行却干等到超时。故每组启动前先清理并采集日志起点。
-            if find_proc("BetterGI.exe"):
-                kill_proc("BetterGI.exe", graceful=True)
-                time.sleep(2)
-            _grp_base = _log_snapshot(_bettergi_log_dir(), date_str)
-            # 组执行期守住原神前台焦点（否则刷「不是原神，暂停」卡死）
             _fg_evt = threading.Event()
             _keep_fg = _keep_genshin_foreground_enabled(self.cfg)
-            pid = start_bettergi_with_args(gi_exe, ["--startGroups", g],
-                                           keep_foreground=_keep_fg,
-                                           foreground_until=(_fg_evt if _keep_fg else None),
-                                           log_func=lambda lv, t: self.emit_log(lv, t))
-            if not pid:
-                self.emit_log("err", f"[调度器] 启动调度组失败：{g}")
-                continue
-            _grp_ok = monitor_config_group(date_str, g, timeout,
-                                           lambda lv, t: self.emit_log(lv, t),
-                                           self._stop_event,
-                                           baseline=_grp_base)
-            _fg_evt.set()
+
+            def _sched_grp_start(_g=g, _evt=_fg_evt, _keep=_keep_fg):
+                # 单实例：上一组执行完 BetterGI 仍驻留，带参启动会被互斥量拦截、参数不转发，
+                # 组不执行却干等到超时。故每组启动前先清理。
+                if find_proc("BetterGI.exe"):
+                    kill_proc("BetterGI.exe", graceful=True)
+                    time.sleep(2)
+                return start_bettergi_with_args(
+                    gi_exe, ["--startGroups", _g],
+                    keep_foreground=_keep,
+                    foreground_until=(_evt if _keep else None),
+                    log_func=lambda lv, t: self.emit_log(lv, t))
+
+            def _sched_grp_monitor(_base, _g=g, _evt=_fg_evt):
+                # 组执行期守住原神前台焦点（否则刷「不是原神，暂停」卡死）
+                try:
+                    return monitor_config_group(date_str, _g, timeout,
+                                                lambda lv, t: self.emit_log(lv, t),
+                                                self._stop_event, baseline=_base)
+                finally:
+                    _evt.set()
+
+            _grp_ok, _gfst = _focus_retry_loop(
+                lambda lv, t: self.emit_log(lv, t), self._stop_event, self.cfg,
+                f"调度组「{g}」", _sched_grp_start, _sched_grp_monitor, date_str)
+            if _gfst.get("retries"):
+                self.emit_log("info", f"[调度器] 调度组「{g}」焦点异常已自动重跑 "
+                                      f"{_gfst['retries']} 次")
             if not _grp_ok:
                 self.emit_log("warn", f"[调度器] 调度组 {g} 未确认完成")
         self.emit_log("ok", f"[调度器] 账号「{name}」调度组执行完成")
@@ -12356,10 +12593,10 @@ class SchedGroupWorker(BaseWorker):
                 if not self._wait_allow():
                     break
                 self.emit_log("info", f"[直接] 等待调度组「{g}」执行完成...")
-                if not monitor_config_group(date_str, g, 7200,
-                                            lambda lv, t: self.emit_log(lv, t),
-                                            self._stop_event,
-                                            log_dir=log_dir, baseline=baseline):
+                if not _group_run_ok(date_str, g, 7200,
+                                     lambda lv, t: self.emit_log(lv, t),
+                                     self._stop_event,
+                                     log_dir=log_dir, baseline=baseline):
                     # 启动失败自动重试：以 BetterGI 自身日志为准（没出现「任务启动！」/
                     # 遮罩未起/画面截不到都属于本次启动失败），关闭残留实例后带
                     # --startGroups 重启。只重试一次，且用户已停止/暂停时绝不重试。
@@ -12374,6 +12611,7 @@ class SchedGroupWorker(BaseWorker):
                     except Exception:
                         pass
                     _time.sleep(3)
+                    _refocus_before_retry(lambda lv, t: self.emit_log(lv, t))
                     _rb = _log_snapshot(log_dir, date_str)
                     _rp = start_bettergi_with_args(
                         gi_exe, ["--startGroups"] + list(groups[_gi:]),
@@ -12386,10 +12624,10 @@ class SchedGroupWorker(BaseWorker):
                         continue
                     self.emit_log("info", f"[直接] 已重启 BetterGI（进程号：{_rp}），重新等待调度组「{g}」...")
                     baseline = _rb
-                    if not monitor_config_group(date_str, g, 7200,
-                                                lambda lv, t: self.emit_log(lv, t),
-                                                self._stop_event,
-                                                log_dir=log_dir, baseline=baseline):
+                    if not _group_run_ok(date_str, g, 7200,
+                                         lambda lv, t: self.emit_log(lv, t),
+                                         self._stop_event,
+                                         log_dir=log_dir, baseline=baseline):
                         self.emit_log("warn", f"[直接] 调度组「{g}」重试后仍未通过")
                         group_ok = False
                     else:
@@ -12612,10 +12850,10 @@ class SchedGroupWorker(BaseWorker):
                 self.emit_log("err", f"[调度器] 启动切换组失败：{gi}")
                 continue
             self.emit_log("info", f"BetterGI 进程号：{p}")
-            group_ok = monitor_config_group(date_str, gi, self.timeout_sec,
-                                            lambda lv, t: self.emit_log(lv, t),
-                                            self._stop_event,
-                                            baseline=_switch_baseline)
+            group_ok = _group_run_ok(date_str, gi, self.timeout_sec,
+                                     lambda lv, t: self.emit_log(lv, t),
+                                     self._stop_event,
+                                     baseline=_switch_baseline)
             # 启动失败自动重试：没见到「任务启动！」/遮罩未起即判本次启动失败，
             # 关闭残留实例后带 --startGroups 重启一次；用户已停止时不重试。
             if not group_ok and not self._stop_event.is_set():
@@ -12626,6 +12864,7 @@ class SchedGroupWorker(BaseWorker):
                 except Exception:
                     pass
                 time.sleep(3)
+                _refocus_before_retry(lambda lv, t: self.emit_log(lv, t))
                 _switch_baseline = _log_snapshot(_bettergi_log_dir(), date_str)
                 _rp2 = start_bettergi_with_args(gi_exe, ["--startGroups", gi],
                                                 keep_foreground=_keep_fg,
@@ -12636,10 +12875,10 @@ class SchedGroupWorker(BaseWorker):
                 else:
                     self.emit_log("info", f"[调度器] 已重启 BetterGI（进程号：{_rp2}），"
                                           f"重新等待切换组 {gi}...")
-                    group_ok = monitor_config_group(date_str, gi, self.timeout_sec,
-                                                    lambda lv, t: self.emit_log(lv, t),
-                                                    self._stop_event,
-                                                    baseline=_switch_baseline)
+                    group_ok = _group_run_ok(date_str, gi, self.timeout_sec,
+                                             lambda lv, t: self.emit_log(lv, t),
+                                             self._stop_event,
+                                             baseline=_switch_baseline)
                     if group_ok:
                         self.emit_log("ok", f"[调度器] 切换组 {gi} 重启重试成功")
             _fg_evt.set()   # 切换组已结束，守护线程退出
@@ -12714,13 +12953,16 @@ class SchedGroupWorker(BaseWorker):
             _hang_story_sec = int(self.cfg.get("onedragon_hang_story_sec", 1800) or 0)
             _hang_max = int(self.cfg.get("onedragon_hang_restart_max", 2) or 0)
             ok = False
+            _retry_by_focus = False
             for _try_idx in range(0, max(0, _hang_max) + 1):
                 if self._stop_event.is_set():
                     self.emit_log("warn", "[卡死] 已手动停止，不再重启")
                     return False
                 if _try_idx:
-                    self.emit_log("warn", f"[卡死] 第 {_try_idx}/{_hang_max} 次自动重启："
-                                          f"关闭 BetterGI 后重新下发一条龙「{onedragon}」")
+                    self.emit_log("warn",
+                                  f"[{'焦点' if _retry_by_focus else '卡死'}] "
+                                  f"第 {_try_idx}/{_hang_max} 次自动重启："
+                                  f"关闭 BetterGI 后重新下发一条龙「{onedragon}」")
                     try:
                         cleanup_bettergi(lambda lv, t: self.emit_log(lv, t), self._stop_event)
                     except Exception as _e:
@@ -12729,6 +12971,16 @@ class SchedGroupWorker(BaseWorker):
                         if self._stop_event.is_set() or not find_proc("BetterGI.exe"):
                             break
                         time.sleep(1)
+                    if _retry_by_focus:
+                        # 焦点异常重跑前必须把游戏真正摆回前台，否则重跑会以同样方式再失败
+                        try:
+                            _unminimize_genshin_window()
+                            if not _restore_genshin_window():
+                                self.emit_log("warn", "[焦点] 重跑前切回游戏前台未成功，"
+                                                      "仍继续重跑（可能再次失败）")
+                        except Exception as _fe:
+                            self.emit_log("warn", f"[焦点] 重跑前切回游戏前台出错：{_fe}")
+                    _retry_by_focus = False
                 _od_base = _log_snapshot(_bettergi_log_dir(), date_str)
                 if not start_bettergi_onedragon(gi_exe, onedragon):
                     self.emit_log("err", "[直接] 一条龙启动失败")
@@ -12747,6 +12999,25 @@ class SchedGroupWorker(BaseWorker):
                                           hang_story_sec=_hang_story_sec,
                                           hang_state=_hang_state,
                                           pause_event=self._pause_event)
+                # —— 焦点异常：本次任务有跳过，判无效重跑（同样吃 _hang_max 次数上限）——
+                # 一条龙整体可能报「已完成」，但中途有任务因拿不到焦点被直接结束，
+                # 只看 ok 会漏，所以独立扫本次日志确认。
+                _fv = _scan_log_focus(_bettergi_log_dir(), date_str, _od_base)
+                _focus_hole = (_fv["focus_lines"] > 0
+                               and not _fv["user_cancel"]
+                               and not self._stop_event.is_set())
+                if _focus_hole:
+                    self.emit_log("warn", f"[焦点] 一条龙出现 {_fv['focus_lines']} 行焦点异常"
+                                          f"（{_fv['why']}）：有任务是在拿不到焦点时被结束的，"
+                                          "实际没执行")
+                if _focus_hole and _try_idx < _hang_max:
+                    _retry_by_focus = True
+                    continue
+                if _focus_hole:
+                    self.emit_log("err", f"[焦点] 一条龙已重跑 {_hang_max} 次，仍有任务因焦点丢失"
+                                         "被跳过，放弃自动重跑（不再循环）")
+                    ok = False
+                    break
                 if ok or self._stop_event.is_set():
                     break
                 if not _hang_state.get("hang"):
@@ -12978,22 +13249,36 @@ class SchedGroupWorker(BaseWorker):
             # 一条龙『前』调度组：账号级 before==前 时先跑组，再跑一条龙
             self._run_od_side_groups(gi_exe, date_str, name, task, groups, "前")
             self.emit_log("info", f"[胡桃] 启动 BetterGI 执行一条龙：{onedragon}...")
-            _od_base = _log_snapshot(_bettergi_log_dir(), date_str)
-            pid = start_bettergi_onedragon(gi_exe, onedragon)
-            if not pid:
-                self.emit_log("err", "[胡桃] BetterGI 一条龙启动失败")
-                ok = False
-            else:
-                self.emit_log("info", f"[胡桃] BetterGI 进程号：{pid}")
-                ok = monitor_bettergi_log(
+            _od_started = []
+
+            def _hutao_od_start():
+                _p = start_bettergi_onedragon(gi_exe, onedragon)
+                if not _p:
+                    self.emit_log("err", "[胡桃] BetterGI 一条龙启动失败")
+                    return 0
+                self.emit_log("info", f"[胡桃] BetterGI 进程号：{_p}")
+                _od_started.append(1)
+                return _p
+
+            def _hutao_od_monitor(_base):
+                return monitor_bettergi_log(
                     date_str, timeout, lambda lv, t: self.emit_log(lv, t),
                     self._stop_event, keywords=("一条龙和配置组任务结束", "任务结束"),
-                    baseline=_od_base, expect_od_config=onedragon)
+                    baseline=_base, expect_od_config=onedragon)
+
+            ok, _fst = _focus_retry_loop(
+                lambda lv, t: self.emit_log(lv, t), self._stop_event, self.cfg,
+                f"胡桃一条龙「{onedragon}」", _hutao_od_start, _hutao_od_monitor, date_str)
+            if _fst.get("retries"):
+                self.emit_log("info", f"[胡桃] 焦点异常已自动重跑 {_fst['retries']} 次")
+            if _od_started:
                 # 一条龙『后』调度组：必须在 close_game / close_bettergi 收尾之前执行，
                 # 否则游戏已被关掉，调度组没环境可跑（旧版就是这里直接进收尾）
                 self._run_od_side_groups(gi_exe, date_str, name, task, groups, "后",
                                          close_game=close_game,
                                          close_bettergi=close_bettergi)
+            else:
+                self.emit_log("warn", "[胡桃] 一条龙未能启动，跳过『后』调度组")
         else:
             ok = self._finish_after_login(gi_exe, date_str, timeout, groups, name)
         if close_bettergi:
@@ -13224,56 +13509,29 @@ class SchedGroupWorker(BaseWorker):
             # 到就直接抛「当前获取焦点的窗口不是原神」把任务判成「任务结束」跳过——
             # 任务一行没跑。这种缺口事后拉回前台补不了，只能重跑。
             # 实测 2026-12-30 不高兴账号：焦点丢失 133 秒，邮件任务被跳过。
-            _od_retry_max = max(0, int(self.cfg.get("onedragon_hang_restart_max", 2) or 0))
-            ok = False
-            _od_started = False
-            for _try_idx in range(0, _od_retry_max + 1):
-                if stop.is_set():
-                    _log("warn", "[焦点] 已手动停止，不再重跑")
-                    break
-                _focus_state = {}
-                _od_base = _log_snapshot(_bettergi_log_dir(), date_str)
-                _log("info", f"启动 BetterGI 执行一条龙：{onedragon}..."
-                             + (f"（第 {_try_idx + 1}/{_od_retry_max + 1} 次）" if _try_idx else ""))
-                pid = start_bettergi_onedragon(gi_exe, onedragon)
-                if not pid:
+            _od_started = []
+
+            def _app_od_start():
+                _p = start_bettergi_onedragon(gi_exe, onedragon)
+                if not _p:
                     _log("err", "BetterGI 一条龙启动失败")
-                    ok = False
-                    break
-                _log("info", f"BetterGI 进程号：{pid}")
-                _od_started = True
-                ok = monitor_bettergi_log(
+                    return 0
+                _log("info", f"BetterGI 进程号：{_p}")
+                _od_started.append(1)
+                return _p
+
+            def _app_od_monitor(_base):
+                return monitor_bettergi_log(
                     date_str, timeout, lambda lv, t: self.emit_log(lv, t),
                     stop, keywords=("一条龙和配置组任务结束", "任务结束"),
-                    baseline=_od_base, expect_od_config=onedragon,
-                    focus_retry=True, hang_state=_focus_state)
-                if ok or stop.is_set():
-                    break
-                if not _focus_state.get("focus_lost"):
-                    break      # 非焦点异常（启动失败/超时等），沿用原有语义
-                if _try_idx >= _od_retry_max:
-                    _log("err", f"[焦点] 已重跑 {_od_retry_max} 次，仍有任务因焦点丢失被跳过，"
-                                "放弃自动重跑（不再循环）")
-                    break
-                _log("warn", f"[焦点] 第 {_try_idx + 1}/{_od_retry_max} 次重跑："
-                             f"本次命中 {_focus_state.get('focus_lines', 0)} 行焦点异常日志，"
-                             "先关闭 BetterGI、把游戏切回前台，再重新下发同一条一条龙")
-                try:
-                    kill_proc("BetterGI.exe")
-                except Exception as _e:
-                    _log("warn", f"[焦点] 关闭 BetterGI 异常：{_e}")
-                for _w in range(30):
-                    if stop.is_set() or not find_proc("BetterGI.exe"):
-                        break
-                    time.sleep(1)
-                # 重跑前置：把游戏还原并切回前台。焦点异常的直接成因就是前台落在
-                # 桌面 / BetterGI 自身，不先把游戏摆回前台，重跑会以同样方式再失败。
-                try:
-                    _unminimize_genshin_window()
-                    if not _restore_genshin_window():
-                        _log("warn", "[焦点] 重跑前切回游戏前台失败，仍继续重跑（可能再次失败）")
-                except Exception as _e:
-                    _log("warn", f"[焦点] 重跑前切回游戏前台出错：{_e}")
+                    baseline=_base, expect_od_config=onedragon)
+
+            _log("info", f"启动 BetterGI 执行一条龙：{onedragon}...")
+            ok, _fst = _focus_retry_loop(
+                lambda lv, t: self.emit_log(lv, t), stop, self.cfg,
+                f"一条龙「{onedragon}」", _app_od_start, _app_od_monitor, date_str)
+            if _fst.get("retries"):
+                _log("info", f"[焦点] 本次已自动重跑 {_fst['retries']} 次")
             # 一条龙『后』调度组：收尾（关游戏/关 BetterGI）之前执行
             if not _od_started:
                 _log("warn", "[焦点] 一条龙未能启动，跳过『后』调度组")
@@ -13554,25 +13812,43 @@ class SchedGroupWorker(BaseWorker):
             time.sleep(3)
             if onedragon:
                 # 一条龙『前』调度组：账号级 before==前 时先跑组，再跑一条龙
-                self._run_od_side_groups(gi_exe, date_str, name, task, groups, "前",
+                # 本函数签名不含 groups：账号级「一条龙前后调度组」统一从 task 取，
+                # 旧写法直接引用 groups 会 NameError，TG 一配前置组就整个账号任务失败
+                self._run_od_side_groups(gi_exe, date_str, name, task,
+                                         task.get("groups") or [], "前",
                                          close_game=False, close_bettergi=False)
                 self.emit_log("info", f"[TeyvatGuide] 启动 BetterGI 执行一条龙：{onedragon}...")
-                _od_base = _log_snapshot(_bettergi_log_dir(), date_str)
-                pid = start_bettergi_onedragon(gi_exe, onedragon)
-                if not pid:
-                    self.emit_log("err", "[TeyvatGuide] BetterGI 一条龙启动失败")
-                    ok = False
-                else:
-                    self.emit_log("info", f"[TeyvatGuide] BetterGI 进程号：{pid}")
-                    ok = monitor_bettergi_log(
+                _tg_od_started = []
+
+                def _tg_od_start():
+                    _p = start_bettergi_onedragon(gi_exe, onedragon)
+                    if not _p:
+                        self.emit_log("err", "[TeyvatGuide] BetterGI 一条龙启动失败")
+                        return 0
+                    self.emit_log("info", f"[TeyvatGuide] BetterGI 进程号：{_p}")
+                    _tg_od_started.append(1)
+                    return _p
+
+                def _tg_od_monitor(_base):
+                    return monitor_bettergi_log(
                         date_str, timeout, lambda lv, t: self.emit_log(lv, t),
                         self._stop_event, keywords=("一条龙和配置组任务结束", "任务结束"),
-                        baseline=_od_base, expect_od_config=onedragon)
+                        baseline=_base, expect_od_config=onedragon)
+
+                ok, _tgf = _focus_retry_loop(
+                    lambda lv, t: self.emit_log(lv, t), self._stop_event, self.cfg,
+                    f"TeyvatGuide 一条龙「{onedragon}」",
+                    _tg_od_start, _tg_od_monitor, date_str)
+                if _tgf.get("retries"):
+                    self.emit_log("info", f"[TeyvatGuide] 焦点异常已自动重跑 {_tgf['retries']} 次")
+                if _tg_od_started:
                     # 一条龙『后』调度组：收尾（关游戏/关 BetterGI）之前执行
                     self._run_od_side_groups(gi_exe, date_str, name, task,
                                              task.get("groups") or [], "后",
                                              close_game=close_game,
                                              close_bettergi=close_bettergi)
+                else:
+                    self.emit_log("warn", "[TeyvatGuide] 一条龙未能启动，跳过『后』调度组")
             else:
                 ok = self._finish_after_login(gi_exe, date_str, timeout,
                                               task.get("groups") or [], name)

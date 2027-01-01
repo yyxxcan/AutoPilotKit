@@ -817,6 +817,121 @@ def game_running() -> bool:
     return _proc_running(_EXE_NAMES)
 
 
+def _enum_pids(names):
+    """按进程名枚举 (pid, 名字小写)，与 _proc_running 同源（ctypes Toolhelp，无子进程）。"""
+    want = {n.lower() for n in names if n}
+    out = []
+    if not want:
+        return out
+    try:
+        import ctypes
+        from ctypes import wintypes
+    except Exception:
+        return out
+
+    class _PE32(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_void_p),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_PE32)]
+        k32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_PE32)]
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
+        if not snap or snap == ctypes.c_void_p(-1).value:
+            return out
+        try:
+            e = _PE32()
+            e.dwSize = ctypes.sizeof(_PE32)
+            ok = k32.Process32FirstW(ctypes.c_void_p(snap), ctypes.byref(e))
+            while ok:
+                nm = (e.szExeFile or "").lower()
+                if nm in want and e.th32ProcessID:
+                    out.append((int(e.th32ProcessID), nm))
+                ok = k32.Process32NextW(ctypes.c_void_p(snap), ctypes.byref(e))
+        finally:
+            k32.CloseHandle(ctypes.c_void_p(snap))
+    except Exception:
+        return out
+    return out
+
+
+def _winerr_text(code):
+    """Win32 错误码 → 一句人话（只覆盖结束进程会遇到的那几种）。"""
+    try:
+        code = int(code)
+    except Exception:
+        return str(code)
+    return {
+        5: "拒绝访问，本工具权限不足",
+        6: "句柄无效",
+        87: "参数错误",
+        1168: "找不到元素",
+    }.get(code, "错误码 {}".format(code))
+
+
+def _terminate_pid(pid):
+    """直接用 Win32 API 结束进程，返回 (是否成功, 错误码, 错误说明)。
+
+    不依赖 taskkill：打包成无控制台程序后调外部命令拿不到细节，而且 taskkill
+    的返回码只有 1 / 128 两种笼统含义，分不清「没权限」和「进程已经退出」，
+    之前把所有失败都报成「可能需要以管理员身份运行」就是因为这个。
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+    except Exception as exc:
+        return False, -1, "无法加载 ctypes：{}".format(exc)
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = ctypes.c_void_p
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.TerminateProcess.restype = wintypes.BOOL
+        k32.TerminateProcess.argtypes = [ctypes.c_void_p, wintypes.UINT]
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        h = k32.OpenProcess(0x0001, False, int(pid))  # PROCESS_TERMINATE
+        if not h:
+            err = ctypes.get_last_error()
+            return False, err, _winerr_text(err)
+        try:
+            if not k32.TerminateProcess(ctypes.c_void_p(h), 1):
+                err = ctypes.get_last_error()
+                return False, err, _winerr_text(err)
+            return True, 0, ""
+        finally:
+            k32.CloseHandle(ctypes.c_void_p(h))
+    except Exception as exc:
+        return False, -1, repr(exc)
+
+
+def _taskkill_pid(pid):
+    """兜底：taskkill /F /PID，返回 (返回码, 它自己的错误原文)。"""
+    try:
+        p = subprocess.run(["taskkill", "/F", "/PID", str(int(pid))],
+                           capture_output=True,
+                           stdin=subprocess.DEVNULL,
+                           creationflags=0x08000000)  # CREATE_NO_WINDOW
+    except Exception as exc:
+        return -1, repr(exc)
+    txt = (p.stderr or b"").decode("mbcs", "replace").strip()
+    if not txt:
+        txt = (p.stdout or b"").decode("mbcs", "replace").strip()
+    return int(p.returncode), txt.replace("\r\n", " ").replace("\n", " ")[:160]
+
+
 def _reg_target() -> tuple:
     """返回 (键路径, 值名)：优先国服，其次国际服，都没有默认国服。"""
     try:
@@ -3396,24 +3511,50 @@ class GameLaunchPage(QWidget):
             self._on_launch()
 
     def _kill_game(self):
-        exe = os.path.basename(_game_exe())
-        names = [n for n in ([exe] if exe else list(_EXE_NAMES)) if n]
-        target = ""
-        for n in names:
-            if _proc_running([n]):
-                target = n
-                break
-        if not target:
-            self._note("没有检测到游戏进程")
-            return
+        want = []
         try:
-            rc = subprocess.run(["taskkill", "/F", "/IM", target],
-                                capture_output=True).returncode
-        except Exception as exc:
-            self._note("结束进程失败：{}".format(exc), True)
+            _one = os.path.basename(_game_exe())
+        except Exception:
+            _one = ""
+        if _one:
+            want.append(_one)
+        for n in _EXE_NAMES:
+            if n not in want:
+                want.append(n)
+        pids = _enum_pids(want)
+        if not pids:
+            self._note("没有检测到游戏进程")
+            self._refresh_state()
             return
-        self._note("已结束进程：{}".format(target) if rc == 0
-                   else "结束进程失败，可能需要以管理员身份运行", rc != 0)
+        done, fails = [], []
+        for pid, name in pids:
+            ok_t, _err, msg_t = _terminate_pid(pid)
+            if ok_t:
+                done.append("%s(%d)" % (name, pid))
+                continue
+            # Win32 没杀掉，再用 taskkill 试一次，并把它自己的原话一并留下
+            tk_rc, tk_msg = _taskkill_pid(pid)
+            if tk_rc == 0:
+                done.append("%s(%d)" % (name, pid))
+            else:
+                fails.append("%s(%d)：%s%s" % (
+                    name, pid, msg_t,
+                    ("；taskkill：{}".format(tk_msg)) if tk_msg else ""))
+        # 等进程真的消失再报结果，别再出现「提示失败其实已结束 / 提示成功其实还在」
+        _t0 = time.time()
+        while time.time() - _t0 < 6.0:
+            if not _enum_pids(want):
+                break
+            time.sleep(0.2)
+        left = _enum_pids(want)
+        if left:
+            detail = "；".join(fails) if fails else "进程仍在运行"
+            self._note(("结束进程失败：%s\r\n"
+                        "若游戏是以管理员身份启动的（或带反作弊驱动），本工具权限不足，"
+                        "请用管理员身份运行本工具后再试，或在任务管理器里结束它")
+                       % (detail,), True)
+        else:
+            self._note(("已结束进程：" + "、".join(done)) if done else "已结束进程")
         self._refresh_state()
 
     def _on_launch(self):

@@ -35,10 +35,11 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import zipfile
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QObject, QPoint, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor, QFont, QFontMetrics, QPainter, QPalette, QPen, QPolygonF,
 )
@@ -930,6 +931,264 @@ def _taskkill_pid(pid):
     if not txt:
         txt = (p.stdout or b"").decode("mbcs", "replace").strip()
     return int(p.returncode), txt.replace("\r\n", " ").replace("\n", " ")[:160]
+
+
+# ---------------------------------------------------------------------------
+# 游戏进程监视（对齐胡桃 GameLifeCycle / ProcessFactory 的做法）
+#
+# 以前是「每 3~5 秒按进程名问一遍在不在」，关了立刻重开就会被当成一直没退出，
+# 登录态守卫也就永远等不到收尾。胡桃的做法是拿具体进程的句柄去等它退出：
+#   - 判断在跑：同一个 SessionId + 句柄没 signaled + 枚举后已退出的剔掉
+#   - 感知退出：句柄退出通知，毫秒级；只有「压根没进程」时才 2 秒重扫一次
+#   - 提权游戏拿不到句柄（拒绝访问）→ 降级 2 秒轮询，不报错
+#   - 循环里不带「本次启动」状态：旧句柄退出就重扫到新 PID，关了又开自然识别
+# ---------------------------------------------------------------------------
+_SYNCHRONIZE = 0x00100000
+_WAIT_OBJECT_0 = 0
+_WAIT_TIMEOUT = 0x102
+_INFINITE = 0xFFFFFFFF
+_MAXIMUM_WAIT_OBJECTS = 60  # 留几个位置给 refresh / stop 句柄
+
+_K32_CACHE = None
+
+
+def _kernel32():
+    """惰性初始化 kernel32 的常用签名，只建一次。"""
+    global _K32_CACHE
+    if _K32_CACHE is not None:
+        return _K32_CACHE
+    import ctypes
+    from ctypes import wintypes
+
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateEventW.restype = ctypes.c_void_p
+    k.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+    k.SetEvent.argtypes = [ctypes.c_void_p]
+    k.ResetEvent.argtypes = [ctypes.c_void_p]
+    k.CloseHandle.argtypes = [ctypes.c_void_p]
+    k.OpenProcess.restype = ctypes.c_void_p
+    k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k.WaitForSingleObject.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+    k.WaitForMultipleObjects.restype = wintypes.DWORD
+    k.WaitForMultipleObjects.argtypes = [
+        wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), wintypes.BOOL, wintypes.DWORD,
+    ]
+    k.ProcessIdToSessionId.argtypes = [wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    k.ProcessIdToSessionId.restype = wintypes.BOOL
+    _K32_CACHE = (ctypes, wintypes, k)
+    return _K32_CACHE
+
+
+def _session_id_of(pid):
+    """进程所属 SessionId，取不到返回 -1。"""
+    try:
+        ctypes, wintypes, k = _kernel32()
+        sid = wintypes.DWORD(0)
+        if k.ProcessIdToSessionId(int(pid), ctypes.byref(sid)):
+            return int(sid.value)
+    except Exception:
+        pass
+    return -1
+
+
+def _open_sync(pid):
+    """拿一个只等退出的句柄，返回 (handle, 错误码)。打不开通常是权限不足。"""
+    try:
+        ctypes, _wintypes, k = _kernel32()
+        h = k.OpenProcess(_SYNCHRONIZE, False, int(pid))
+        if h:
+            return int(h), 0
+        return 0, ctypes.get_last_error()
+    except Exception as exc:
+        return 0, getattr(exc, "errno", -1) or -1
+
+
+def _proc_alive(pid):
+    """进程是否还活着（优先句柄等 0 毫秒，打不开退回枚举）。"""
+    try:
+        ctypes, _wintypes, k = _kernel32()
+        h = k.OpenProcess(_SYNCHRONIZE, False, int(pid))
+        if h:
+            try:
+                return int(k.WaitForSingleObject(ctypes.c_void_p(h), 0)) == _WAIT_TIMEOUT
+            finally:
+                k.CloseHandle(ctypes.c_void_p(h))
+    except Exception:
+        pass
+    return any(p == int(pid) for p, _ in _enum_pids(_EXE_NAMES))
+
+
+def _wait_exit(pid, timeout_s):
+    """等某个 PID 退出，返回 True 表示已退出。拿不到句柄就按存活轮询。"""
+    h, _err = _open_sync(pid)
+    end = time.time() + max(0.0, float(timeout_s))
+    if not h:
+        while time.time() < end:
+            if not _proc_alive(pid):
+                return True
+            time.sleep(0.2)
+        return not _proc_alive(pid)
+    try:
+        ctypes, _wintypes, k = _kernel32()
+        r = int(k.WaitForSingleObject(ctypes.c_void_p(h), int(max(0.0, timeout_s) * 1000)))
+        return r == _WAIT_OBJECT_0
+    except Exception:
+        return not _proc_alive(pid)
+    finally:
+        try:
+            k.CloseHandle(ctypes.c_void_p(h))
+        except Exception:
+            pass
+
+
+def _game_processes(extra_names=()):
+    """当前游戏进程 [(pid, 小写名)]，照抄胡桃的三道过滤。"""
+    names = list(_EXE_NAMES)
+    for n in extra_names:
+        if n and n not in names:
+            names.append(n)
+    sid = _session_id_of(os.getpid())
+    out = []
+    for pid, name in _enum_pids(names):
+        if sid >= 0 and _session_id_of(pid) != sid:
+            continue
+        if not _proc_alive(pid):
+            continue
+        out.append((pid, name))
+    return out
+
+
+class _GameWatcher(QObject):
+    """游戏进程监视，对齐胡桃 GameLifeCycle.SpinWaitGameExitAsync。
+
+    - 有进程：挂句柄等退出，毫秒级感知；没进程：每 2 秒重扫一次
+    - 提权游戏拿不到句柄时降级成 2 秒轮询
+    - 循环不携带「本次启动」状态，关了又开能识别成两个不同的会话
+    """
+
+    DISCOVERY_MS = 2000
+
+    changed = Signal(bool, list)  # (是否运行中, 当前 PID 列表)
+    started = Signal(list)        # 从没进程 → 有进程
+    finished = Signal()           # 从有进程 → 没进程
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._thread = None
+        self._refresh_h = 0
+        self._stop_h = 0
+        self._running = False
+        self._pids = []
+        self._fallback = False
+
+    @property
+    def running(self):
+        return self._running
+
+    @property
+    def pids(self):
+        return list(self._pids)
+
+    def start(self):
+        if self._thread is not None:
+            return
+        try:
+            ctypes, _wintypes, k = _kernel32()
+            self._refresh_h = int(k.CreateEventW(None, True, False, None) or 0)
+            self._stop_h = int(k.CreateEventW(None, True, False, None) or 0)
+        except Exception:
+            self._refresh_h = self._stop_h = 0
+        self._thread = threading.Thread(target=self._loop, name="glp-game-watch", daemon=True)
+        self._thread.start()
+
+    def refresh(self):
+        """状态被我改过（刚启动/刚结束进程），别等了，立刻重扫。"""
+        try:
+            if self._refresh_h:
+                ctypes, _wintypes, k = _kernel32()
+                k.SetEvent(ctypes.c_void_p(self._refresh_h))
+        except Exception:
+            pass
+
+    def stop(self):
+        try:
+            if self._stop_h:
+                ctypes, _wintypes, k = _kernel32()
+                k.SetEvent(ctypes.c_void_p(self._stop_h))
+        except Exception:
+            pass
+        self._thread = None
+
+    # ---- 后台线程 ----
+    def _loop(self):
+        while True:
+            try:
+                ctypes, _wintypes, k = _kernel32()
+            except Exception:
+                return
+            if self._refresh_h:
+                try:
+                    k.ResetEvent(ctypes.c_void_p(self._refresh_h))
+                except Exception:
+                    pass
+            procs = _game_processes()
+            pids = [p for p, _ in procs]
+            was_running = self._running
+            was_pids = self._pids
+            self._running = bool(pids)
+            self._pids = pids
+            if pids != was_pids or self._running != was_running:
+                self.changed.emit(self._running, list(pids))
+                if self._running and not was_running:
+                    self.started.emit(list(pids))
+                elif was_running and not self._running:
+                    self.finished.emit()
+            if not pids:
+                if self._wait_any([], self.DISCOVERY_MS):
+                    return
+                continue
+            handles = []
+            missing = 0
+            for pid in pids[:_MAXIMUM_WAIT_OBJECTS]:
+                h, _err = _open_sync(pid)
+                if h:
+                    handles.append(h)
+                else:
+                    missing += 1
+            try:
+                # 有拿不到句柄的进程时不能无限等：那个进程退出不会触发任何句柄
+                timeout = self.DISCOVERY_MS if missing else None
+                if self._wait_any(handles, timeout):
+                    return
+            finally:
+                for h in handles:
+                    try:
+                        k.CloseHandle(ctypes.c_void_p(h))
+                    except Exception:
+                        pass
+
+    def _wait_any(self, handles, timeout_ms):
+        """等任意句柄 / refresh / stop。返回 True 表示该退出线程。"""
+        hs = list(handles)
+        if self._refresh_h:
+            hs.append(self._refresh_h)
+        if self._stop_h:
+            hs.append(self._stop_h)
+        if not hs:
+            time.sleep(0.5)
+            return False
+        try:
+            ctypes, _wintypes, k = _kernel32()
+            arr = (ctypes.c_void_p * len(hs))(*[ctypes.c_void_p(h) for h in hs])
+            t = _INFINITE if timeout_ms is None else int(timeout_ms)
+            r = int(k.WaitForMultipleObjects(len(hs), arr, False, t))
+        except Exception:
+            time.sleep(0.5)
+            return False
+        if r == 0xFFFFFFFF or r == _WAIT_TIMEOUT:
+            return False
+        idx = r - _WAIT_OBJECT_0
+        return bool(self._stop_h) and idx == len(hs) - 1
 
 
 def _reg_target() -> tuple:
@@ -2680,6 +2939,11 @@ class GameLaunchPage(QWidget):
         self._pending_bettergi = False
         self._bg_pending = False
         self._bg_deadline = 0.0
+        # 界面上当前显示的运行状态：按钮文本与点击行为都以它为准，绝不各判一套
+        self._ui_running = False
+        # 本轮启动实际看到的进程 PID：登录态守卫只等这几个，不再按进程名问
+        self._launch_pids = []
+        self._guard_timer = None
         self._build()
         self._apply_theme()
         self._hook_theme()
@@ -3228,10 +3492,18 @@ class GameLaunchPage(QWidget):
 
     # ---------------- 定时器 / 状态 ----------------
     def _timers(self):
+        # 进程状态由 _GameWatcher 事件驱动（句柄等退出，毫秒级）；
+        # 这个定时器只做兜底重放，不再承担「发现进程」的职责
         self._state_timer = QTimer(self)
         self._state_timer.setInterval(3000)
         self._state_timer.timeout.connect(self._refresh_state)
         self._state_timer.start()
+        self._watcher = _GameWatcher(self)
+        self._watcher.changed.connect(self._on_watcher_changed)
+        self._watcher.started.connect(self._on_watcher_started)
+        self._watcher.finished.connect(self._on_game_finished)
+        self._watcher.start()
+        self.destroyed.connect(self._watcher.stop)
         QTimer.singleShot(120, self._bootstrap)
 
     def showEvent(self, ev):
@@ -3410,10 +3682,38 @@ class GameLaunchPage(QWidget):
         self._note("已删除账号：{}".format(name))
 
     def _refresh_state(self):
-        # 页面不可见时直接跳过：避免非当前页每 3s 枚举一次进程表
-        if not self.isVisible() and not self._wait_started_at:
-            return
-        running = game_running()
+        """兜底重放：运行状态由监视器事件驱动，这里只把当前值刷到界面。"""
+        self._apply_running(self._watcher.running)
+
+    def _on_watcher_changed(self, running, pids):
+        self._apply_running(running)
+
+    def _on_watcher_started(self, pids):
+        """本轮启动看到的第一批进程：登录态守卫只认这几个 PID。"""
+        if (getattr(self, "_pending_archive_acct", None) or
+                getattr(self, "_restore_sdk_blob", None) is not None):
+            self._launch_pids = list(pids)
+
+    def _on_game_finished(self):
+        """本次会话的进程全退了：立刻收尾，不再等 5 秒轮询。
+
+        以前靠「还有没有叫这名字的进程」判退出，关了立刻重开就会一直看到有进程，
+        归档和还原永远等不到收尾；现在只等本次启动那几个 PID 退出。
+        """
+        if (getattr(self, "_pending_archive_acct", None) or
+                getattr(self, "_restore_sdk_blob", None) is not None):
+            self._stop_guard_timer()
+            self._launch_pids = []
+            self._finish_launch_guard()
+
+    def _apply_running(self, running):
+        """运行状态刷到界面。按钮文本与点击行为都以 _ui_running 为准，不各判一套。"""
+        running = bool(running)
+        if not running:
+            # 监视器「没进程」时每 2 秒才重扫一次，这中间新起的进程用实时枚举补上，
+            # 否则界面写着「启动游戏」、点下去却走结束进程分支
+            running = game_running()
+        self._ui_running = running
         self.lab_state.setText("运行中" if running else "未运行")
         self.lab_state.set_color_key("C_ADD" if running else "C_HINT")
         self.btn_launch.setText("结束进程" if running else "启动游戏")
@@ -3505,49 +3805,48 @@ class GameLaunchPage(QWidget):
         return acct
 
     def _on_launch_clicked(self):
-        if game_running():
+        # 以界面上显示的运行状态为准：写着「结束进程」就结束，写着「启动游戏」就启动。
+        # 以前这里重新判一次 game_running()，会出现「按钮说启动、实际把刚重开的游戏结束掉」。
+        if self._ui_running:
             self._kill_game()
         else:
             self._on_launch()
 
     def _kill_game(self):
-        want = []
+        _one = ""
         try:
             _one = os.path.basename(_game_exe())
         except Exception:
             _one = ""
-        if _one:
-            want.append(_one)
-        for n in _EXE_NAMES:
-            if n not in want:
-                want.append(n)
-        pids = _enum_pids(want)
-        if not pids:
+        # 初始快照：拿 PID，后面复核要按 PID 比对，不能只看「名字还在不在」
+        procs = _game_processes([_one] if _one else [])
+        if not procs:
             self._note("没有检测到游戏进程")
+            self._watcher.refresh()
             self._refresh_state()
             return
         done, fails = [], []
-        for pid, name in pids:
+        for pid, name in procs:
             ok_t, _err, msg_t = _terminate_pid(pid)
-            if ok_t:
-                done.append("%s(%d)" % (name, pid))
-                continue
-            # Win32 没杀掉，再用 taskkill 试一次，并把它自己的原话一并留下
-            tk_rc, tk_msg = _taskkill_pid(pid)
-            if tk_rc == 0:
-                done.append("%s(%d)" % (name, pid))
-            else:
-                fails.append("%s(%d)：%s%s" % (
-                    name, pid, msg_t,
-                    ("；taskkill：{}".format(tk_msg)) if tk_msg else ""))
-        # 等进程真的消失再报结果，别再出现「提示失败其实已结束 / 提示成功其实还在」
-        _t0 = time.time()
-        while time.time() - _t0 < 6.0:
-            if not _enum_pids(want):
-                break
-            time.sleep(0.2)
-        left = _enum_pids(want)
-        if left:
+            # 胡桃同款：结束之后一定要等到真的退出（它给 5 秒），不能拿到成功就宣布完事
+            exited = ok_t or _wait_exit(pid, 5.0)
+            if not exited:
+                # Win32 没杀掉，再用 taskkill /F /PID 试一次，并把它自己的原话留下
+                tk_rc, tk_msg = _taskkill_pid(pid)
+                exited = (tk_rc == 0) or _wait_exit(pid, 2.0)
+                if not exited:
+                    fails.append("%s(%d)：%s%s" % (
+                        name, pid, msg_t,
+                        ("；taskkill：{}".format(tk_msg)) if tk_msg else ""))
+                    continue
+            done.append("%s(%d)" % (name, pid))
+        # 复核（胡桃 TryKillGameProcessAsync 同款）：重新枚举的结果，并上初始快照里
+        # 还没退出的——句柄可能比一次枚举快照活得久，只信枚举会误报成功
+        remaining = {pid for pid, _ in _game_processes([_one] if _one else [])}
+        remaining |= {pid for pid, _ in procs if _proc_alive(pid)}
+        # 我刚改过进程状态，让监视器立刻重扫，别等下一个发现周期
+        self._watcher.refresh()
+        if remaining:
             detail = "；".join(fails) if fails else "进程仍在运行"
             self._note(("结束进程失败：%s\r\n"
                         "若游戏是以管理员身份启动的（或带反作弊驱动），本工具权限不足，"
@@ -3698,7 +3997,12 @@ class GameLaunchPage(QWidget):
         if mihoyo is not None:
             self._pending_archive_acct = mihoyo
             self._archive_ticks = 0
-            QTimer.singleShot(5000, self._poll_archive_acct)
+            self._launch_pids = []
+            # 上一轮如果还挂着守卫（比如刚关掉还没收尾就点了启动），先停掉再开新的，
+            # 否则两条链会互相抢状态
+            self._start_guard_timer()
+        # 我刚发起启动，让监视器立刻重扫，不用等 2 秒发现周期
+        self._watcher.refresh()
 
     def _wait_window_then_bettergi(self):
         """与胡桃一致：等游戏主窗口真的出现后，再用 bettergi://start 触发 BetterGI 启动。
@@ -3733,8 +4037,41 @@ class GameLaunchPage(QWidget):
             return
         QTimer.singleShot(400, self._wait_window_then_bettergi)
 
+    def _start_guard_timer(self):
+        """守卫轮询定时器：可停止、可复用，替代裸 QTimer.singleShot。
+
+        裸 singleShot 没法取消，重新启动就会多挂一条链，两条链互相覆盖状态。
+        """
+        t = getattr(self, "_guard_timer", None)
+        if t is None:
+            t = QTimer(self)
+            t.setSingleShot(True)
+            t.timeout.connect(self._poll_archive_acct)
+            self._guard_timer = t
+        t.setInterval(3000)
+        t.start()
+
+    def _stop_guard_timer(self):
+        t = getattr(self, "_guard_timer", None)
+        if t is not None:
+            try:
+                t.stop()
+            except Exception:
+                pass
+
+    def _session_alive(self):
+        """本轮启动的进程还有没有活着。
+
+        有 PID 就只认那几个（胡桃 AfterAsync 同款：票据登录不留痕，等这一局退出），
+        拿不到 PID 时才退回监视器的整体状态。
+        """
+        pids = list(getattr(self, "_launch_pids", None) or [])
+        if pids:
+            return any(_proc_alive(p) for p in pids)
+        return bool(self._watcher.running)
+
     def _poll_archive_acct(self):
-        """票据路径专用：游戏还在跑就先归档，游戏一退出就收尾还原。
+        """票据路径专用：游戏还在跑就先归档，本轮进程一退出就收尾还原。
 
         只在票据路径挂这一条：走注册表换号进来的，档案本来就是刚从它写回去的，
         没必要再存一遍。判定条件是「注册表值相对启动前变了」——没变说明游戏还停在
@@ -3747,7 +4084,7 @@ class GameLaunchPage(QWidget):
         restore = getattr(self, "_restore_sdk_blob", None)
         if not acct and restore is None:
             return
-        if not game_running():
+        if not self._session_alive():
             self._finish_launch_guard()
             return
         if acct:
@@ -3767,11 +4104,11 @@ class GameLaunchPage(QWidget):
                 self._note("已把本次登录态存为账号档案「{}」，下次启动可直接选它切号，"
                            "不用再让游戏退出登录".format(name))
         self._archive_ticks = int(getattr(self, "_archive_ticks", 0)) + 1
-        if self._archive_ticks >= 4320:
-            # 6 小时兜底：游戏一直不退，也不能永久挂着一个定时器
+        if self._archive_ticks >= 7200:
+            # 6 小时兜底（3 秒一轮）：游戏一直不退，也不能永久挂着定时器
             self._finish_launch_guard()
             return
-        QTimer.singleShot(5000, self._poll_archive_acct)
+        self._start_guard_timer()
 
     def _finish_launch_guard(self):
         """游戏已退出：先把票据登录出来的新账号存成档案，再把启动前的登录态写回去。"""
@@ -3779,6 +4116,8 @@ class GameLaunchPage(QWidget):
         restore = getattr(self, "_restore_sdk_blob", None)
         self._pending_archive_acct = None
         self._restore_sdk_blob = None
+        self._stop_guard_timer()
+        self._launch_pids = []
         if acct:
             ok = False
             try:

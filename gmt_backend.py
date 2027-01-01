@@ -354,6 +354,27 @@ def _atomic_write_json(path: str, obj) -> None:
     os.replace(tmp, path)
 
 
+def _atomic_write_text(path: str, text: str, encoding: str = "utf-8") -> None:
+    """原子写文本：.tmp → flush+fsync → os.replace。失败抛异常给调用方。
+
+    用于改写外部程序（BetterGI）的配置文件：这些文件不是本程序的，写坏一个
+    字节整份配置就废了，宁可失败也不能半截落盘。
+    """
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    except Exception:
+        pass
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding=encoding) as f:
+        f.write(text)
+        try:
+            f.flush()
+            os.fsync(f.fileno())
+        except Exception:
+            pass
+    os.replace(tmp, path)
+
+
 def _config_backup(path: str, keep: int = 5) -> None:
     """保存前把现有文件备份为 <名字>.autobak_<时间戳>，只保留最近 keep 份。"""
     if not os.path.isfile(path):
@@ -404,7 +425,8 @@ def _load_json_recover(path: str, default, label: str = ""):
     except Exception as _e:
         _base = os.path.basename(path)
         _dir = os.path.dirname(path) or "."
-        bad = "%s.bad_%s" % (path, time.strftime("%Y%m%d_%H%M%S"))
+        # 固定文件名（不用时间戳）：反复损坏时覆盖同一份留证，不会把目录堆满
+        bad = "%s.bad" % path
         try:
             os.replace(path, bad)
             _cfg_log("%s 解析失败（%s），坏文件已改名留证：%s"
@@ -8932,8 +8954,11 @@ def modify_bettergi_config(config_path, target_name):
     if new_text == text:
         return False
     try:
-        with open(config_path, "w", encoding="utf-8") as f:
-            f.write(new_text)
+        _config_backup(config_path, keep=3)
+    except Exception:
+        pass
+    try:
+        _atomic_write_text(config_path, new_text)
         return True
     except Exception:
         return False
@@ -9637,7 +9662,10 @@ def _fg_owner_kind(info):
 #
 # 判定放在执行结束后独立扫日志：一条龙 / 调度组整体「完成」了也可能夹着被跳过的
 # 任务，只看 monitor 返回值（ok=True）会把这种"成功但缺项"漏掉。
-_FOCUS_ERR_MARK = "当前获取焦点的窗口不是原神"
+# BetterGI 实际写出的是「当前获取焦点的窗口为: explorer，不是原神，暂停」，
+# 中间夹着窗口进程名，整句硬匹配永远对不上。只按不含变量的尾巴「不是原神」判，
+# 早期版本的「当前获取焦点的窗口不是原神」写法同样被它覆盖。
+_FOCUS_ERR_MARK = "不是原神"
 _USER_CANCEL_MARKS = ("停止快捷键", "任务被取消", "任务中断")
 
 
@@ -9953,14 +9981,14 @@ def monitor_bettergi_log(date_str, timeout_sec, log_func, stop_event=None,
     blur_owner = 0          # 其中前台是本工具 / BetterGI 自身
     blur_desktop = 0        # 其中前台是桌面 / 系统壳界面
     blur_app = 0            # 其中前台是其它应用（才可能是用户自己在用电脑）
-    focus_err_lines = 0     # 焦点异常行数（「当前获取焦点的窗口不是原神」）
+    focus_err_lines = 0     # 焦点异常行数（命中 _FOCUS_ERR_MARK，即「不是原神」）
     focus_err_why = ""      # 最近一条焦点异常原文（重跑提示用）
     user_cancel = False     # 用户按 BetterGI 停止热键 / 取消任务：不算故障，不重跑
     blur_total = 0          # 累计失焦秒数
     # 只读新增日志：起点优先用调用方启动前采集的 baseline（防止启动后到监控开始之间
     # 写出的开始标志被跳过，进而误判"参数未生效"），
     # 无 baseline 时退回监控开始时的文件大小，避免读历史旧"执行结束"造成误判
-    for _p in _log_file_paths(log_dir, date_str):
+    for _p in _log_file_paths(log_dir, date_str, include_next_day=True):
         try:
             if baseline and _p in baseline:
                 last_size[_p] = int(baseline.get(_p) or 0)
@@ -9977,7 +10005,7 @@ def monitor_bettergi_log(date_str, timeout_sec, log_func, stop_event=None,
                 log_func("warn", "[BetterGI] BetterGI 进程已提前退出，完成标志未出现，判定失败")
                 _log_od_cost(False)
                 return False
-            for p in _log_file_paths(log_dir, date_str):
+            for p in _log_file_paths(log_dir, date_str, include_next_day=True):
                 try:
                     sz = os.path.getsize(p)
                     pos = last_size.get(p, 0)
@@ -10000,7 +10028,7 @@ def monitor_bettergi_log(date_str, timeout_sec, log_func, stop_event=None,
                                     # 不是原神」，说明该任务是拿不到焦点时被结束的，任务一行
                                     # 没跑（BetterGI 会判「任务结束」后直接跳到下一项）。
                                     # 由调用方按 focus_retry 判本次无效并重跑。
-                                    if "当前获取焦点的窗口不是原神" in line:
+                                    if _FOCUS_ERR_MARK in line:
                                         focus_err_lines += 1
                                         if not focus_err_why:
                                             focus_err_why = line.strip()[:160]
@@ -10448,7 +10476,7 @@ def monitor_config_group(date_str, group_name, timeout_sec, log_func, stop_event
     # 只读新增日志：起点优先用调用方启动前采集的 baseline（防止 gate 空等期间
     # 组已执行完毕、起始偏移被推到结束标志之后导致永远收不到信号），
     # 无 baseline 时退回监控开始时的文件大小，避免读历史旧"执行结束"造成误判
-    for _p in _log_file_paths(log_dir, date_str):
+    for _p in _log_file_paths(log_dir, date_str, include_next_day=True):
         try:
             if baseline and _p in baseline:
                 last_size[_p] = int(baseline.get(_p) or 0)
@@ -10474,7 +10502,7 @@ def monitor_config_group(date_str, group_name, timeout_sec, log_func, stop_event
             yield_since = 0.0
         yield_sec = (_time.time() - yield_since) if yield_since else 0.0
         yield_budget = (_FG_YIELD_MAX_SEC <= 0) or (yield_sec < _FG_YIELD_MAX_SEC)
-        for p in _log_file_paths(log_dir, date_str):
+        for p in _log_file_paths(log_dir, date_str, include_next_day=True):
             try:
                 sz = os.path.getsize(p)
                 pos = last_size.get(p, 0)
@@ -10689,7 +10717,7 @@ def monitor_main_world_entered(date_str, timeout_sec, log_func, stop_event=None,
     _next_progress = _start_ts + max(1, int(progress_sec or 15))
     last_size = {}
     # 只读新增日志：以监控开始时文件大小为起点，避免读到历史日志中的旧"进入主界面"造成误判
-    for _p in _log_file_paths(log_dir, date_str):
+    for _p in _log_file_paths(log_dir, date_str, include_next_day=True):
         try:
             last_size[_p] = os.path.getsize(_p)
         except Exception:
@@ -10697,7 +10725,7 @@ def monitor_main_world_entered(date_str, timeout_sec, log_func, stop_event=None,
     while _time.time() < deadline:
         if stop_event is not None and stop_event.is_set():
             return False
-        for p in _log_file_paths(log_dir, date_str):
+        for p in _log_file_paths(log_dir, date_str, include_next_day=True):
             try:
                 sz = os.path.getsize(p)
                 pos = last_size.get(p, 0)
@@ -10723,7 +10751,7 @@ def monitor_main_world_entered(date_str, timeout_sec, log_func, stop_event=None,
 def _bettergi_log_tail_contains(log_dir, date_str, needle, tail_bytes=65536):
     """检查当天 BetterGI 日志**尾部**是否含指定关键字（只读，用于失败前回看）。"""
     try:
-        for p in _log_file_paths(log_dir, date_str):
+        for p in _log_file_paths(log_dir, date_str, include_next_day=True):
             try:
                 size = os.path.getsize(p)
                 with open(p, "r", encoding="utf-8", errors="ignore") as f:
@@ -10746,7 +10774,7 @@ def _log_snapshot(log_dir, date_str):
     """
     snap = {}
     try:
-        for p in _log_file_paths(log_dir, date_str):
+        for p in _log_file_paths(log_dir, date_str, include_next_day=True):
             try:
                 snap[p] = os.path.getsize(p)
             except Exception:
@@ -10765,7 +10793,7 @@ def _bettergi_log_growth(log_dir, date_str, baseline, max_bytes=262144):
     if not log_dir:
         return ""
     chunks = []
-    for p in _log_file_paths(log_dir, date_str):
+    for p in _log_file_paths(log_dir, date_str, include_next_day=True):
         base = int((baseline or {}).get(p, 0) or 0)
         try:
             size = os.path.getsize(p)
@@ -11244,7 +11272,7 @@ def _bettergi_started_recently(log_dir, date_str, within_sec=180):
     解析不到时间戳时按"已启动"处理（宁可不动，也不重复启动）。
     """
     now = time.time()
-    for p in _log_file_paths(log_dir, date_str):
+    for p in _log_file_paths(log_dir, date_str, include_next_day=True):
         try:
             size = os.path.getsize(p)
             with open(p, "r", encoding="utf-8", errors="ignore") as f:
@@ -11279,7 +11307,7 @@ def _world_entered_recently(log_dir, date_str, within_sec=300):
     留下的"进入主界面"误当成刚进入；解析不到时间戳时按已进入处理。
     """
     now = time.time()
-    for p in _log_file_paths(log_dir, date_str):
+    for p in _log_file_paths(log_dir, date_str, include_next_day=True):
         try:
             size = os.path.getsize(p)
             with open(p, "rb") as f:
@@ -11850,7 +11878,7 @@ def ocr_genshin_uid_bettergi(group_name, log_func, stop_event=None, max_retries=
         log_dir = _bettergi_log_dir(cfg)
         # 记录本次识别起点：只读本次调度组运行后新增的日志，避免读到历史残留 UID 造成误判
         last_size = {}
-        for _p in _log_file_paths(log_dir, date_str):
+        for _p in _log_file_paths(log_dir, date_str, include_next_day=True):
             try:
                 last_size[_p] = os.path.getsize(_p)
             except Exception:
@@ -11897,7 +11925,7 @@ def ocr_genshin_uid_bettergi(group_name, log_func, stop_event=None, max_retries=
         if not _mon_ok:
             log_func("warn", f"[UID识别] 调度组「{group_name}」未确认执行结束，视为识别失败")
             return ""
-        for p in _log_file_paths(log_dir, date_str):
+        for p in _log_file_paths(log_dir, date_str, include_next_day=True):
             try:
                 pos = last_size.get(p, 0)
                 with open(p, "r", encoding="utf-8", errors="ignore") as f:

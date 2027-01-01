@@ -90,7 +90,8 @@ def _load_json_recover(path, default, label=""):
     except Exception as _e:
         _base = os.path.basename(path)
         _dir = os.path.dirname(path) or "."
-        bad = "%s.bad_%s" % (path, time.strftime("%Y%m%d_%H%M%S"))
+        # 固定文件名（不用时间戳）：反复损坏时覆盖同一份留证，不会把目录堆满
+        bad = "%s.bad" % path
         try:
             os.replace(path, bad)
             _cfg_log("%s 解析失败（%s），坏文件已改名留证：%s"

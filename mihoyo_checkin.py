@@ -1690,10 +1690,26 @@ def _load_state(data_dir: str = "") -> dict:
         return {}
 
 
+def _atomic_json(path: str, obj) -> None:
+    """原子写 JSON：.tmp → flush+fsync → os.replace。写一半被中断不会毁掉旧记录。"""
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    except Exception:
+        pass
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=2)
+        try:
+            f.flush()
+            os.fsync(f.fileno())
+        except Exception:
+            pass
+    os.replace(tmp, path)
+
+
 def _save_state(state: dict, data_dir: str = "") -> None:
     try:
-        with open(_state_file(data_dir), "w", encoding="utf-8") as f:
-            json.dump(state, f, ensure_ascii=False, indent=2)
+        _atomic_json(_state_file(data_dir), state)
     except Exception:
         pass
 

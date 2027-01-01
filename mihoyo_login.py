@@ -2333,9 +2333,16 @@ def _hl_fp() -> str:
         if path:
             try:
                 os.makedirs(root, exist_ok=True)
-                with open(path, "w", encoding="utf-8") as f:
+                _tmp = path + ".tmp"
+                with open(_tmp, "w", encoding="utf-8") as f:
                     json.dump({"fp": fp, "seed_id": seed_id,
                                "seed_time": seed_time}, f)
+                    try:
+                        f.flush()
+                        os.fsync(f.fileno())
+                    except Exception:
+                        pass
+                os.replace(_tmp, path)
             except Exception:                    # noqa: BLE001
                 pass
     return fp

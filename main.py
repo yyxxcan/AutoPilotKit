@@ -26281,8 +26281,7 @@ class MainWindow(QMainWindow):
                     shutil.copyfile(p, bak)
             except Exception:
                 pass
-            with open(p, "w", encoding="utf-8") as f:
-                json.dump(cur, f, ensure_ascii=False, indent=2)
+            _gbs._atomic_write_json(p, cur)
             return True, ""
         except Exception as e:
             return False, f"写入 BetterGI config.json 失败：{e}"
@@ -28909,8 +28908,7 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         try:
-            with open(fp, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+            _gbs._atomic_write_json(fp, data)
         except Exception as e:
             return False, False, f"写回一条龙配置失败：{e}"
         if uid is None:
@@ -29036,8 +29034,7 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         try:
-            with open(fp, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+            _gbs._atomic_write_json(fp, data)
         except Exception as e:
             return False, False, f"写回一条龙配置失败：{e}"
         if uid is None:
@@ -29499,8 +29496,7 @@ class MainWindow(QMainWindow):
                         _shutil.copy2(fp, fp + ".autobak_note")
                     except Exception:
                         pass
-                    with open(fp, "w", encoding="utf-8") as f:
-                        json.dump(_payload, f, ensure_ascii=False, indent=2)
+                    _gbs._atomic_write_json(fp, _payload)
                 # 自动秘境里「领奖树脂设定 / 分解圣遗物 / 培养计划」等项在
                 # BetterGI 中不属于一条龙配置，需要写回独立任务 config.json。
                 if _cfg_patch and not is_mock:
@@ -30312,8 +30308,7 @@ class MainWindow(QMainWindow):
                     _shutil.copy2(fp, fp + ".autobak_note")
                 except Exception:
                     pass
-                with open(fp, "w", encoding="utf-8") as f:
-                    json.dump(_payload, f, ensure_ascii=False, indent=2)
+                _gbs._atomic_write_json(fp, _payload)
             except Exception as e:
                 _ElMessage.warning(self, f"保存配置失败：{e}")
                 return
@@ -30672,8 +30667,7 @@ class MainWindow(QMainWindow):
                     data["TaskOrder"] = [r.key for r in rows]
                     data["TaskEnabledList"] = _en_map
                     try:
-                        with open(fp_at_open, "w", encoding="utf-8") as f:
-                            json.dump(data, f, ensure_ascii=False, indent=2)
+                        _gbs._atomic_write_json(fp_at_open, data)
                     except Exception as e:
                         _ElMessage.warning(self, f"保存顺序失败：{e}")
                         return

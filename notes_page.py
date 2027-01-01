@@ -148,7 +148,7 @@ def _read_cache_file(name):
         return []
     except Exception:
         try:
-            os.replace(path, "{}.bad.{}".format(path, int(time.time())))
+            os.replace(path, "{}.bad".format(path))   # 固定名：反复损坏覆盖同一份，不堆积
         except Exception:
             pass
         return []

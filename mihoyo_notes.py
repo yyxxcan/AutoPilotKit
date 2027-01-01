@@ -293,10 +293,26 @@ def _load_fp_state(fp_file: str) -> dict:
         return {}
 
 
+def _atomic_json(path: str, obj) -> None:
+    """原子写 JSON：.tmp → flush+fsync → os.replace。写坏不落盘，旧文件保持原样。"""
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    except Exception:
+        pass
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=2)
+        try:
+            f.flush()
+            os.fsync(f.fileno())
+        except Exception:
+            pass
+    os.replace(tmp, path)
+
+
 def _save_fp_state(state: dict, fp_file: str):
     try:
-        with open(fp_file, "w", encoding="utf-8") as f:
-            json.dump(state, f, ensure_ascii=False, indent=2)
+        _atomic_json(fp_file, state)
     except Exception:
         pass
 
@@ -634,8 +650,7 @@ def drop_daily_note_challenge(data_dir: str, ltuid: str) -> None:
         data.pop(str(ltuid), None)
         path = _challenge_file(data_dir)
         try:
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=1)
+            _atomic_json(path, data)
         except Exception:                                   # noqa: BLE001
             pass
 
@@ -1431,8 +1446,7 @@ def load_profile_picture_map(force: bool = False) -> dict:
             if m:
                 st["map"], st["ts"] = m, now
                 try:
-                    with open(path, "w", encoding="utf-8") as f:
-                        json.dump({"ts": now, "map": m}, f, ensure_ascii=False)
+                    _atomic_json(path, {"ts": now, "map": m})
                 except OSError:
                     pass
                 return m

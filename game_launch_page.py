@@ -238,6 +238,8 @@ _DEFAULT_CFG = {
     "server_backup": True,     # 改 config.ini 前是否备份到 data/game_launch_backup/
     "hdr_on": False,           # 启动前写 WINDOWS_HDR_ON=1（同胡桃 WindowsHDR handler）
     "starward_pt": False,      # 启动后拉起 starward://playtime/<biz>（同胡桃 Starward handler）
+    "elevate": False,          # 用 runas 提权启动；默认 False=普通权限（BetterGI 联动需要同级）
+    "hide_on_launch": False,   # 启动游戏后收起主窗口，游戏退出后自动放回来
 }
 
 
@@ -1297,34 +1299,39 @@ def write_sdk(blob: bytes) -> bool:
 
 
 def _prune_backups(keep=10):
-    """只保留最近 keep 份登录态备份。
+    """只保留最近 keep 份自动落盘的登录态，临时快照与未认领保底合计计算。
 
-    每次切换账号都备份一份 .bin，实测能堆到 74 个文件 / 186 MB，
-    而用户真正会回退的只有最近几份。
+    每次切换账号都备份一份 .bin，实测能堆到 74 个文件 / 186 MB，而用户真正会
+    回退的只有最近几份，所以给总数封顶（默认 10 份），超出按修改时间从旧的删。
+    命名档案（文件名就是账号名）绝不参与剪枝：那是用户手工登录一次换来的唯一
+    一份登录态，剪掉等于该账号的登录记录彻底丢失。
     """
     try:
-        items = []
-        for n in os.listdir(_BAK_DIR):
-            if not n.lower().endswith(".bin"):
-                continue
-            # 只剪「启动前自动快照」，绝不碰用户命名过的账号档案。
-            # 命名档案的文件名就是账号名（无 mihoyo_sdk_ 时间戳前缀），是用户
-            # 手工登录一次换来的唯一一份登录态，误剪等于该账号登录记录彻底丢失。
-            if not n.startswith(_SNAP_PREFIX):
-                continue
-            p = os.path.join(_BAK_DIR, n)
-            try:
-                items.append((os.path.getmtime(p), p))
-            except OSError:
-                continue
-        items.sort(reverse=True)
-        for _mt, p in items[max(1, int(keep)):]:
-            try:
-                os.remove(p)
-            except OSError:
-                pass
+        keep = max(1, int(keep))
     except Exception:
-        pass
+        keep = 10
+    items = []
+    try:
+        names = os.listdir(_BAK_DIR)
+    except Exception:
+        return
+    for n in names:
+        if not n.lower().endswith(".bin"):
+            continue
+        # 只剪自动落盘的两类：启动前临时快照、未认领保底；命名档案一律不动
+        if not (n.startswith(_SNAP_PREFIX) or n.startswith(_UNCLAIMED_PREFIX)):
+            continue
+        p = os.path.join(_BAK_DIR, n)
+        try:
+            items.append((os.path.getmtime(p), p))
+        except OSError:
+            continue
+    items.sort(key=lambda x: x[0], reverse=True)
+    for _mt, p in items[keep:]:
+        try:
+            os.remove(p)
+        except OSError:
+            pass
 
 
 def _unique_bak_path(prefix: str) -> str:
@@ -1410,6 +1417,11 @@ def ensure_sdk_saved() -> str:
         path = _unique_bak_path(_UNCLAIMED_PREFIX)
         with open(path, "wb") as f:
             f.write(blob)
+        # 新建一份就顺手把总数压回上限，否则未认领档案会一直累积
+        try:
+            _prune_backups()
+        except Exception:
+            pass
         return path
     except Exception:
         return ""
@@ -1504,6 +1516,97 @@ def _backup_single_file(path: str, tag: str = "") -> str:
         return dst
     except Exception:
         return ""
+
+
+def _prune_ini_backups(tag: str, keep: int):
+    """只保留最近 keep 份该类备份，防止每次启动都攒一份把目录撑大。
+
+    _backup_single_file 产出的名字是「config_时间戳_tag.ini」，同一秒内重复备份会
+    再补 _1 / _2 序号，所以用正则整名匹配而不是简单后缀判断，否则重名的那几份既
+    清不掉也数不到。按 tag 区分用途：启动备份是 launch，切服备份是 before_switch，
+    清理只碰自己那一类，绝不误删切服前留的那份。
+    """
+    try:
+        pat = re.compile(r"^config_\d{8}_\d{6}_%s(_\d+)?\.ini$" % re.escape(tag))
+        names = [n for n in os.listdir(_BAK_DIR) if pat.match(n)]
+    except Exception:
+        return
+    items = []
+    for n in names:
+        fp = os.path.join(_BAK_DIR, n)
+        try:
+            items.append((os.path.getmtime(fp), fp))
+        except Exception:
+            continue
+    items.sort(key=lambda x: x[0], reverse=True)
+    for _mt, fp in items[keep:]:
+        try:
+            os.remove(fp)
+        except Exception:
+            pass
+
+
+def backup_game_config_ini(exe: str) -> str:
+    """启动前备份游戏目录的 config.ini，返回备份路径；没有该文件或失败返回空。
+
+    胡桃 LaunchExecutionChannelOptionsHandler 每次启动都备份一次 config.ini，
+    源码注释写明是为了防「不兼容的启动器把文件删掉」。我们同样每次启动留一份：
+    config.ini 里存着 channel / sub_channel / game_version，一旦被别的启动器或
+    残留进程写坏，切服判断和版本判断全部失真，有备份就能原样放回去。
+    只保留最近 10 份，避免每次启动都攒一份。
+    """
+    path = game_config_ini_path(exe)
+    if not path or not os.path.isfile(path):
+        return ""
+    dst = _backup_single_file(path, tag="launch")
+    if dst:
+        _prune_ini_backups("launch", 10)
+    return dst
+
+
+def preflight_launch(cfg: dict, exe: str) -> tuple:
+    """启动前统一校验，返回 (是否放行, 提示列表)。
+
+    必须放在切服、切号之前：那些步骤都会写盘，走到一半才发现路径或账号档案有
+    问题，前面的改动已经落盘了。胡桃把这类检查摊在 11 个 Handler 的 BeforeAsync
+    里各管一段，我们集中成一个函数，宁可启动前一次问清楚。
+    """
+    notes = []
+    if not exe or not os.path.isfile(exe):
+        return False, ["未找到游戏主程序，请先在设置里配置原神路径"]
+
+    game_dir = os.path.dirname(exe)
+    if not os.path.isdir(game_dir):
+        return False, ["游戏目录不存在：{}".format(game_dir)]
+
+    ini = game_config_ini_path(exe)
+    if ini and os.path.isfile(ini):
+        if not os.access(ini, os.W_OK):
+            # 切服要写它，游戏运行时 HoYoKProtect 也会回写；只读说明权限不对
+            return False, ["config.ini 不可写：{}（只读或权限不足）".format(ini)]
+        notes.append("config.ini 已就绪：{}".format(ini))
+    else:
+        notes.append("未找到 config.ini，游戏首次启动会自行生成，本次不做切服校验")
+
+    # 账号档案：只在真会用到它的路径上硬拦。开了米游社票据时这份档案不参与启动，
+    # 拿它拦启动属于误伤。
+    acct_key = str(cfg.get("acct") or "")
+    if acct_key.startswith("file:"):
+        path = acct_key[5:]
+        if not cfg.get("mihoyo_login"):
+            if not os.path.isfile(path):
+                return False, ["所选账号档案不存在：{}".format(path)]
+            try:
+                with open(path, "rb") as fp:
+                    blob = fp.read()
+            except Exception as exc:
+                return False, ["读取账号档案失败：{}".format(exc)]
+            if not _sdk_shape_ok(blob):
+                return False, ["账号档案长度与当前注册表值不匹配，已中止启动：{}".format(path)]
+            notes.append("账号档案已校验：{}".format(os.path.basename(path)))
+        elif not os.path.isfile(path):
+            notes.append("所选账号档案不存在，但本次走米游社票据，不参与启动")
+    return True, notes
 
 
 def patch_game_channel(exe: str, channel: int, sub_channel: int) -> tuple:
@@ -2190,22 +2293,28 @@ def build_args(cfg: dict) -> str:
     return " ".join(args)
 
 
-def launch_game(exe: str, args: str) -> int:
-    """按胡桃的方式启动游戏：默认普通权限，仅在系统拒绝访问时才提权重试。
+def launch_game(exe: str, args: str, elevate: bool = False) -> int:
+    """启动游戏：默认普通权限，elevate=True 时改用 runas 提权。
 
-    之前一律用 "runas" 提权，游戏会跑在管理员权限下，而 BetterGI 通常是普通权限，
-    联动时注入/取窗口会失败；同时每次启动都弹 UAC，属于与胡桃不一致的行为。
+    默认不提权的原因：BetterGI 一般以普通权限运行，游戏若跑在管理员权限下，联动时
+    注入和取窗口都会失败；而且每次启动都弹一次 UAC 也很烦。
+
+    两种顺序：
+      * elevate=False：先 open，只在系统返回「拒绝访问 / 共享冲突」时才补一次 runas；
+      * elevate=True：只用 runas。UAC 被点「否」时返回 5（拒绝访问），此时不再退回
+        open——用户刚拒绝了提权，绕过他的选择偷偷用普通权限起来更糟。
     """
     try:
         import ctypes
         game_dir = os.path.dirname(exe)
+        order = ("runas",) if elevate else ("open", "runas")
         rc = 0
-        for verb in ("open", "runas"):
+        for verb in order:
             rc = int(ctypes.windll.shell32.ShellExecuteW(
                 None, verb, exe, (args or None), game_dir, 1))
             if rc > 32:
                 return rc
-            # 5=拒绝访问 32=共享冲突，其余错误提权也救不回来，直接返回
+            # 5=拒绝访问 32=共享冲突，其余错误换动词也救不回来，直接返回
             if rc not in (5, 32):
                 return rc
         return rc
@@ -3333,6 +3442,18 @@ class GameLaunchPage(QWidget):
             "Windows HDR", self._cfg.get("hdr_on", False), None, _REG_HDR_VAL)
         card.v.addLayout(row)
 
+        # 提权启动：默认关闭。游戏跑在管理员权限下时，普通权限的 BetterGI 联动会
+        # 取不到窗口、注入失败，所以只在确实需要时手动打开。
+        self.sw_elevate, row = self._param_row(
+            "管理员启动", self._cfg.get("elevate", False), None, "runas 提权")
+        card.v.addLayout(row)
+
+        # 启动后收起主窗口：游戏全屏时主窗口留着只占任务栏，退出后再放回来。
+        self.sw_hidewin, row = self._param_row(
+            "启动后隐藏主窗口", self._cfg.get("hide_on_launch", False), None,
+            "游戏退出后恢复")
+        card.v.addLayout(row)
+
         # 总开关关闭时禁用全部参数控件（等价胡桃 SettingsExpander.ItemsEnabled）
         self._arg_ctrls = [self.sw_popup, self.sw_exclusive, self.sw_fullscreen,
                            self.sw_ptype, self.cb_ptype, self.cb_res,
@@ -3694,6 +3815,54 @@ class GameLaunchPage(QWidget):
                 getattr(self, "_restore_sdk_blob", None) is not None):
             self._launch_pids = list(pids)
 
+    def _main_window(self):
+        """拿到承载本页的主窗口；本页自己就是顶层窗口时返回 None。"""
+        try:
+            w = self.window()
+        except Exception:
+            return None
+        return w if w is not self else None
+
+    def _maybe_hide_window(self):
+        """启动游戏后收起主窗口：游戏全屏时它留着只占任务栏和内存。
+
+        两个前提：开关打开；托盘图标在位。托盘是唤回窗口的唯一入口，没有它就把
+        窗口藏起来，用户会以为程序没了。窗口用 hide 而不是销毁重建——主窗口构造
+        里注册了全局热键、便签轮询、托盘和调度器，真销毁再建会把这些重复拉起。
+        """
+        if not bool(self._cfg.get("hide_on_launch")):
+            return
+        w = self._main_window()
+        if w is None:
+            return
+        if getattr(w, "_tray", None) is None:
+            self._note("未启用托盘图标，跳过隐藏主窗口")
+            return
+        if not w.isVisible():
+            return
+        try:
+            w.hide()
+            self._hidden_by_launch = True
+            self._note("主窗口已收起，游戏退出后自动恢复（也可从托盘打开）")
+        except Exception:
+            self._hidden_by_launch = False
+
+    def _maybe_show_window(self):
+        """游戏退出后把收起的主窗口放回来；没藏过就什么也不做。"""
+        if not getattr(self, "_hidden_by_launch", False):
+            return
+        self._hidden_by_launch = False
+        w = self._main_window()
+        if w is None:
+            return
+        try:
+            w.show()
+            w.setWindowState(w.windowState() & ~Qt.WindowMinimized)
+            w.raise_()
+            w.activateWindow()
+        except Exception:
+            pass
+
     def _on_game_finished(self):
         """本次会话的进程全退了：立刻收尾，不再等 5 秒轮询。
 
@@ -3705,6 +3874,7 @@ class GameLaunchPage(QWidget):
             self._stop_guard_timer()
             self._launch_pids = []
             self._finish_launch_guard()
+        self._maybe_show_window()
 
     def _apply_running(self, running):
         """运行状态刷到界面。按钮文本与点击行为都以 _ui_running 为准，不各判一套。"""
@@ -3745,10 +3915,14 @@ class GameLaunchPage(QWidget):
                     self._bg_pending = True
                     self._bg_deadline = time.time() + 120
                     QTimer.singleShot(300, self._wait_window_then_bettergi)
+                self._maybe_hide_window()
             elif time.time() - self._wait_started_at > 60:
                 self._wait_started_at = 0.0
                 self.btn_launch.setEnabled(True)
                 self._note("等待 60 秒仍未检测到游戏进程：启动可能被安全软件拦截，或在另一窗口等待操作", True)
+        # 游戏退出后把收起的主窗口放回来（开关打开过才有效）
+        if not self._ui_running:
+            self._maybe_show_window()
 
     # ---------------- 动作 ----------------
     def _cfg_from_ui(self) -> dict:
@@ -3775,6 +3949,12 @@ class GameLaunchPage(QWidget):
         _sw_hdr = getattr(self, "sw_hdr", None)
         if _sw_hdr is not None:
             cfg["hdr_on"] = bool(_sw_hdr.isChecked())
+        _sw_el = getattr(self, "sw_elevate", None)
+        if _sw_el is not None:
+            cfg["elevate"] = bool(_sw_el.isChecked())
+        _sw_hide = getattr(self, "sw_hidewin", None)
+        if _sw_hide is not None:
+            cfg["hide_on_launch"] = bool(_sw_hide.isChecked())
         _sw_sw = getattr(self, "sw_starward", None)
         if _sw_sw is not None:
             cfg["starward_pt"] = bool(_sw_sw.isChecked())
@@ -3865,6 +4045,35 @@ class GameLaunchPage(QWidget):
         if not exe or not os.path.isfile(exe):
             self._note("未找到游戏主程序，请先在设置里配置原神路径", True)
             return
+
+        # 已经在跑就拒绝启动。
+        # 胡桃 LaunchExecutionGameLifeCycleHandler（resume:false）同款：启动前发现
+        # 游戏在跑直接报「游戏正在运行」并中止。不拦的代价很实在：后面切服要去改
+        # config.ini，而游戏进程（HoYoKProtect.sys）会把它回写，改完立刻失效；票据
+        # 登录也是对着一个已在跑的游戏白发一次，白折腾还多一次退登风险。
+        _one = os.path.basename(exe)
+        _running = _game_processes([_one] if _one else [])
+        if _running:
+            self._note("游戏已在运行（%s），本次不重复启动"
+                       % "、".join("%s(%d)" % (n, p) for p, n in _running), True)
+            self._watcher.refresh()
+            self._refresh_state()
+            return
+
+        # 启动前统一校验：游戏目录、config.ini 可写、账号档案是否可用。全部通过才
+        # 往下走，避免切服切到一半才发现路径或档案有问题（那时已经落盘了）。
+        ok_pre, pre_notes = preflight_launch(cfg, exe)
+        if not ok_pre:
+            self._note("启动前校验未通过：" + "；".join(pre_notes), True)
+            return
+        for _msg in pre_notes:
+            self._note(_msg)
+
+        # 启动前留一份 config.ini：胡桃每次启动都备份，防不兼容启动器把它删了。
+        _ini = game_config_ini_path(exe)
+        _ini_bak = backup_game_config_ini(exe)
+        if _ini and os.path.isfile(_ini) and not _ini_bak:
+            self._note("备份 config.ini 失败，本次仍继续启动", True)
 
         # 0) 切服（可选）：放在 exe 校验之后、切号之前。
         #    必须在切号前，因为注册表 SDK 键取决于当前是国服还是国际服；
@@ -3961,7 +4170,10 @@ class GameLaunchPage(QWidget):
         self._pre_sdk = read_sdk()
         # 票据路径另留一份「启动前原样」：游戏退出后要写回去（胡桃 AfterAsync 同款）
         self._restore_sdk_blob = (self._pre_sdk or b"") if mihoyo is not None else None
-        rc = launch_game(exe, args)
+        _el = bool(cfg.get("elevate"))
+        if _el:
+            self._note("将以管理员权限启动（会弹 UAC 确认），联动 BetterGI 时注意权限要一致")
+        rc = launch_game(exe, args, _el)
         if rc <= 32:
             self._note("启动失败，系统返回错误码 {}（5=拒绝访问，需检查权限或安全软件拦截）".format(rc), True)
             return

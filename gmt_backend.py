@@ -13607,7 +13607,7 @@ class SchedGroupWorker(BaseWorker):
                 pass
             return False
 
-        # ── ③ 取路径 → 现换票据 → 直接拉起原神 ────────────────────────
+        # ── ③ 取路径 → 查登录态档案 → 注册表换号（查不到才换票据）─────────
         try:
             exe = _glp._game_exe() or ""
         except Exception:
@@ -13624,29 +13624,60 @@ class SchedGroupWorker(BaseWorker):
         except Exception as _e:
             _log("warn", f"拼装启动参数失败（{_e}），本次按无参数启动")
             args = ""
-        # 票据每次现换、不缓存：缓存会让第二个账号沿用上一个账号的票据（串号）
-        _log("info", f"正在为米游社账号「{acct.get('name')}」换取登录票据...")
+
+        # 胡桃启动游戏从不换票据：它把每个账号的注册表密文存在 game_accounts 表里，
+        # 换号 = 把该密文写回 HKCU\Software\miHoYo\原神，游戏起来就是这个人。
+        # 这条路径不触发「退出登录」，所以本地免密登录记录不会被清掉。
+        # 拿不到档案才回退到下面的票据路径。清场已在 ① 做掉，此刻游戏没在跑，
+        # 写注册表是安全的。
+        use_registry = False
         try:
-            ticket = _glp.auth_ticket(acct.get("cookies") or {}) or ""
+            sdk_blob = _glp.account_blob_for(acct) or b""
         except Exception:
-            ticket = ""
-        if not ticket:
-            _log("err", "换取米游社登录票据失败（stoken 可能已失效），已中止本次启动，不做降级")
+            sdk_blob = b""
+        if sdk_blob:
             try:
-                from notify import emit as _emit_login
-                _emit_login("login.expired",
-                            account=str(acct.get("name") or ""),
-                            detail="换取登录票据失败，stoken 可能已失效，需要重新登录")
-            except Exception:
-                pass
-            return False
-        if not bool(lcfg.get("args_on", True)):
-            # 与胡桃同一口径：命令行参数总开关关掉就不传票据
-            _log("warn", "启动参数总开关已关闭，本次不携带登录票据，"
-                         "登录将完全依赖 BetterGI 自身兜底")
+                if _glp.write_sdk(sdk_blob):
+                    use_registry = True
+                    _log("ok", f"已按账号「{acct.get('name')}」写回登录态，"
+                              f"本次走注册表换号，不触发游戏退出登录")
+                else:
+                    _log("warn", "登录态写回注册表后校验不一致，回退到米游社票据路径")
+            except Exception as _e:
+                _log("warn", f"写回登录态异常（{_e}），回退到米游社票据路径")
         else:
-            args = (args + " " if args else "") + "login_auth_ticket=" + ticket
-            _log("ok", "登录票据已换取成功，将随启动参数注入")
+            _log("info", f"账号「{acct.get('name')}」没有登录态档案，本次走米游社票据")
+
+        if use_registry:
+            # 注册表密文本身就代表「以该账号登录」。再叠 login_auth_ticket 会让游戏
+            # 先对现有账号做一次退出登录再走票据，等于把刚写好的登录态当场作废，
+            # 并在注册表留下 MIHOYOSDK_LOGOUT_RECORD=true。所以这里绝不换票据。
+            if not bool(lcfg.get("args_on", True)):
+                _log("warn", "启动参数总开关已关闭，本次按无参数启动")
+        else:
+            # 票据每次现换、不缓存：缓存会让第二个账号沿用上一个账号的票据（串号）
+            _log("info", f"正在为米游社账号「{acct.get('name')}」换取登录票据...")
+            try:
+                ticket = _glp.auth_ticket(acct.get("cookies") or {}) or ""
+            except Exception:
+                ticket = ""
+            if not ticket:
+                _log("err", "换取米游社登录票据失败（stoken 可能已失效），已中止本次启动，不做降级")
+                try:
+                    from notify import emit as _emit_login
+                    _emit_login("login.expired",
+                                account=str(acct.get("name") or ""),
+                                detail="换取登录票据失败，stoken 可能已失效，需要重新登录")
+                except Exception:
+                    pass
+                return False
+            if not bool(lcfg.get("args_on", True)):
+                # 与胡桃同一口径：命令行参数总开关关掉就不传票据
+                _log("warn", "启动参数总开关已关闭，本次不携带登录票据，"
+                             "登录将完全依赖 BetterGI 自身兜底")
+            else:
+                args = (args + " " if args else "") + "login_auth_ticket=" + ticket
+                _log("ok", "登录票据已换取成功，将随启动参数注入")
         _log("info", "启动原神...")
         try:
             rc = int(_glp.launch_game(exe, args))

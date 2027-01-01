@@ -163,6 +163,15 @@ def _data_dir() -> str:
 _CFG_PATH = os.path.join(_data_dir(), "game_launch.json")
 _MAIN_CFG_PATH = os.path.join(_data_dir(), "config.json")
 _BAK_DIR = os.path.join(_data_dir(), "game_launch_backup")
+# 启动前自动快照的文件名前缀；带这个前缀的才允许被 _prune_backups 自动清剪。
+# 不带前缀的 .bin 是用户命名过的账号档案，等同于胡桃 game_accounts 表里的
+# MihoyoSDK 密文，永久保留，只由用户自己删除或改名。
+_SNAP_PREFIX = "mihoyo_sdk_"
+
+# 米哈游 SDK 的「本设备上次是主动退出登录」标记，形如
+# MIHOYOSDK_LOGOUT_RECORD_<设备ID> 与 ..._h1424350320。存在且为 true 时，
+# 游戏启动直接落到账号列表，本地免密登录记录等于作废。
+_LOGOUT_PREFIX = "MIHOYOSDK_LOGOUT_RECORD_"
 
 _REG_KEY_CN = r"Software\miHoYo\原神"
 _REG_KEY_OS = r"Software\miHoYo\Genshin Impact"
@@ -825,6 +834,67 @@ def read_sdk() -> bytes:
         return b""
 
 
+def reset_logout_record() -> int:
+    """清掉 HKCU\\Software\\miHoYo\\原神 下的 MIHOYOSDK_LOGOUT_RECORD_* 标记。
+
+    这个标记的意思是「本设备上次是主动退出登录」。它还在且为 true 时，游戏一启动
+    就落到账号列表，本地免密登录记录等于作废——此时把登录态密文写回注册表也白写。
+
+    胡桃源码里压根不管这个值，原因是它换号从不经过「退出登录」，这个标记根本没
+    机会被写成 true。我们是先走过票据退登、之后才改成注册表换号的，设备上已经留
+    下了 true，不先清掉，写回密文不会生效。
+
+    只删这个前缀的值，其余一概不碰；删之前把原值写进备份文件，随时可回滚。
+    返回清掉的个数。
+    """
+    removed = []
+    try:
+        import winreg
+        for key in (_REG_KEY_CN, _REG_KEY_OS):
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key, 0,
+                                    winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE) as k:
+                    hits = []
+                    i = 0
+                    while True:
+                        try:
+                            name, val, typ = winreg.EnumValue(k, i)
+                        except OSError:
+                            break
+                        i += 1
+                        if isinstance(name, str) and name.startswith(_LOGOUT_PREFIX):
+                            hits.append((name, val, typ))
+                    for name, val, typ in hits:
+                        try:
+                            winreg.DeleteValue(k, name)
+                            removed.append({"key": key, "name": name,
+                                            "value": repr(val), "type": typ})
+                        except OSError:
+                            pass
+            except OSError:
+                continue
+    except Exception:
+        pass
+    if removed:
+        # 留一份可回滚记录：万一删了反而不对，能照原样写回去
+        try:
+            os.makedirs(_BAK_DIR, exist_ok=True)
+            _bp = os.path.join(_BAK_DIR, "registry_logout_record_backup.json")
+            _old = []
+            if os.path.isfile(_bp):
+                try:
+                    with open(_bp, "r", encoding="utf-8") as _f:
+                        _old = json.load(_f) or []
+                except Exception:
+                    _old = []
+            _old.extend(removed)
+            with open(_bp, "w", encoding="utf-8") as _f:
+                json.dump(_old[-40:], _f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+    return len(removed)
+
+
 def write_sdk(blob: bytes) -> bool:
     key, val = _reg_target()
     try:
@@ -832,9 +902,14 @@ def write_sdk(blob: bytes) -> bool:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key, 0,
                             winreg.KEY_SET_VALUE | winreg.KEY_QUERY_VALUE) as k:
             winreg.SetValueEx(k, val, 0, winreg.REG_BINARY, bytes(blob))
-        return read_sdk() == bytes(blob)
+        if read_sdk() != bytes(blob):
+            return False
     except Exception:
         return False
+    # 登录态既然写回去了，就代表「这台设备现在以此账号登录」，
+    # 那么「上次是主动退出登录」的标记必须同步作废，否则游戏照样落到账号列表。
+    reset_logout_record()
+    return True
 
 
 def _prune_backups(keep=10):
@@ -847,6 +922,11 @@ def _prune_backups(keep=10):
         items = []
         for n in os.listdir(_BAK_DIR):
             if not n.lower().endswith(".bin"):
+                continue
+            # 只剪「启动前自动快照」，绝不碰用户命名过的账号档案。
+            # 命名档案的文件名就是账号名（无 mihoyo_sdk_ 时间戳前缀），是用户
+            # 手工登录一次换来的唯一一份登录态，误剪等于该账号登录记录彻底丢失。
+            if not n.startswith(_SNAP_PREFIX):
                 continue
             p = os.path.join(_BAK_DIR, n)
             try:
@@ -1225,23 +1305,95 @@ def apply_server(exe: str, server_key: str) -> tuple:
 
 
 def list_backups():
-    """列出本工具的登录态档案（data/game_launch_backup/*.bin），新的在前。"""
-    out = []
+    """列出登录态档案，**命名账号优先**，临时快照垫底。
+
+    两类文件放在同一目录，靠文件名区分（对齐胡桃 game_accounts 表的语义）：
+      * 命名档案：文件名就是账号名，例如「真的憋不住了.bin」——用户登录一次后
+        手工命名换来的唯一一份登录态，永久保留；
+      * 临时快照：mihoyo_sdk_YYYYMMDD_HHMMSS.bin——每次启动前无条件留的兜底
+        快照，只留最近几份，可被自动清剪。
+
+    命名档案必须排在前面：用户下拉框里要一眼看到自己的账号，而不是一堆时间戳。
+    """
+    saved, snaps = [], []
     try:
-        names = sorted(os.listdir(_BAK_DIR), reverse=True)
+        names = os.listdir(_BAK_DIR)
     except Exception:
-        return out
+        return []
     for n in names:
         if not n.lower().endswith(".bin"):
             continue
         p = os.path.join(_BAK_DIR, n)
         try:
             size = os.path.getsize(p)
+            mt = os.path.getmtime(p)
         except Exception:
             continue
-        if size > 0:
-            out.append({"path": p, "name": os.path.splitext(n)[0], "size": size})
-    return out
+        if size <= 0:
+            continue
+        item = {"path": p, "name": os.path.splitext(n)[0], "size": size}
+        if n.startswith(_SNAP_PREFIX):
+            item["kind"] = "snap"
+            snaps.append((mt, item))
+        else:
+            item["kind"] = "account"
+            saved.append((mt, item))
+    saved.sort(key=lambda x: x[0], reverse=True)
+    snaps.sort(key=lambda x: x[0], reverse=True)
+    return [it for _mt, it in saved] + [it for _mt, it in snaps]
+
+
+def _slug_name(name):
+    """账号名转成可用作文件名的形式。
+
+    与「检测账号」保存档案时的清洗口径保持一致，否则名字里带空格或斜杠的
+    账号永远匹配不到自己的档案。
+    """
+    return re.sub(r'[\\/:*?"<>|\s]+', "_", str(name or "").strip())
+
+
+def account_blob_for(acct) -> bytes:
+    """按米游社账号找到对应的命名登录态档案，返回注册表密文；找不到返回空。
+
+    这是「胡桃思路」里 game_accounts 表的查询动作：胡桃按 MihoyoSDK 或 Mid
+    反查账号，我们按账号名 / ltuid / 游戏 UID / mid 顺着找文件名，命中即返回。
+    只认命名档案（不带 mihoyo_sdk_ 前缀），临时快照里坐的是谁无从判断，
+    拿它换号就是串号。
+    """
+    if not isinstance(acct, dict):
+        return b""
+    cands = []
+    for k in ("name", "ltuid", "ltuid_v2", "game_uid", "_game_uid", "mid"):
+        v = str(acct.get(k) or "").strip()
+        if not v:
+            continue
+        cands.append(v)
+        s = _slug_name(v)
+        if s and s != v:
+            cands.append(s)
+    if not cands:
+        return b""
+    try:
+        names = os.listdir(_BAK_DIR)
+    except Exception:
+        return b""
+    saved = {}
+    for n in names:
+        if not n.lower().endswith(".bin") or n.startswith(_SNAP_PREFIX):
+            continue
+        saved[os.path.splitext(n)[0]] = os.path.join(_BAK_DIR, n)
+    for c in cands:
+        pth = saved.get(c)
+        if not pth:
+            continue
+        try:
+            with open(pth, "rb") as f:
+                blob = f.read()
+        except Exception:
+            continue
+        if blob and _sdk_shape_ok(blob):
+            return blob
+    return b""
 
 
 def decode_hutao_sdk(v) -> bytes:
@@ -2781,7 +2933,12 @@ class GameLaunchPage(QWidget):
         self.cb_acct.clear()
         self.cb_acct.addItem("不切换（保持当前登录状态）", "")
         for b in backups:
-            self.cb_acct.addItem(b["name"], "file:" + b["path"])
+            # 命名账号直接显示名字；临时快照加前缀，避免一堆时间戳混在账号里看不清
+            if b.get("kind") == "account":
+                text = b["name"]
+            else:
+                text = "快照 " + b["name"][len(_SNAP_PREFIX):] if b["name"].startswith(_SNAP_PREFIX) else b["name"]
+            self.cb_acct.addItem(text, "file:" + b["path"])
         idx = self.cb_acct.findData(cur) if cur else 0
         self.cb_acct.setCurrentIndex(idx if idx >= 0 else 0)
         self.cb_acct.blockSignals(False)
@@ -3072,15 +3229,17 @@ class GameLaunchPage(QWidget):
         #      这里不判断走不走票据，一律先备份，用户随时可还原。
         backup_sdk()
 
-        mihoyo = None
-        if cfg.get("mihoyo_login"):
-            mihoyo = self._check_mihoyo(cfg)
-            if mihoyo is None:
-                return
-
-        # 1) 切号（可选）。米游社登录走票据，与胡桃一致：这条路径完全不碰注册表
+        # 1) 切号（可选）：与胡桃完全同一条路——把该账号的注册表密文原样写回去，
+        #    不退出登录、不经过账号列表，游戏起来就是这个人。
+        #
+        #    顺序很重要，必须排在票据判定之前：注册表密文本身就代表「以该账号
+        #    登录」，若再叠一个 login_auth_ticket，游戏会先对现有账号做一次
+        #    「退出登录」再走票据，等于把刚写好的登录态当场作废，并在注册表里
+        #    留下 MIHOYOSDK_LOGOUT_RECORD=true。所以选了账号档案就只走注册表，
+        #    不再叠票据；票据只在没选档案时作为兜底。
         acct_key = cfg.get("acct") or ""
-        if acct_key.startswith("file:") and mihoyo is None:
+        switched = False
+        if acct_key.startswith("file:"):
             path = acct_key[5:]
             try:
                 with open(path, "rb") as fp:
@@ -3095,8 +3254,19 @@ class GameLaunchPage(QWidget):
             if not write_sdk(blob):
                 self._note("登录状态写入失败，已中止启动", True)
                 return
+            switched = True
+            if cfg.get("mihoyo_login"):
+                self._note("已按所选账号写回登录态，本次不再叠加米游社票据\r\n"
+                           "（叠加会让游戏先退出登录，作废刚写入的登录态）")
 
-        # 2) 启动。米游社登录：先换票据再加 login_auth_ticket=，与胡桃同一条链路
+        # 2) 米游社票据：仅在没选账号档案时使用，作为兜底路径。
+        mihoyo = None
+        if not switched and cfg.get("mihoyo_login"):
+            mihoyo = self._check_mihoyo(cfg)
+            if mihoyo is None:
+                return
+
+        # 3) 启动。仅兜底路径会换票据并加 login_auth_ticket=
         args = build_args(cfg)
         if mihoyo is not None and not bool(cfg.get("args_on", True)):
             # 胡桃里票据是拼在参数串里的，总开关关掉就不传（与它保持一致）

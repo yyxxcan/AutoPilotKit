@@ -3066,6 +3066,12 @@ class GameLaunchPage(QWidget):
             except Exception:
                 pass
 
+        # 0.5) 启动前无条件留一份登录态备份。
+        #      米游社票据登录会让游戏先对现有账号做一次「退出登录」再走票据，
+        #      票据一旦失效就停在账号列表界面，本地免密登录记录随之丢失。
+        #      这里不判断走不走票据，一律先备份，用户随时可还原。
+        backup_sdk()
+
         mihoyo = None
         if cfg.get("mihoyo_login"):
             mihoyo = self._check_mihoyo(cfg)

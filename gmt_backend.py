@@ -13517,11 +13517,26 @@ class SchedGroupWorker(BaseWorker):
         # ── ① 无条件清场 ───────────────────────────────────────────────
         # 本链路不认任何残留登录态：先开的游戏里坐的是谁无从判断，
         # 不清场就会把上一个账号的登录态当成"已就绪"，直接串号。
+        # 清场会强杀原神；被强杀时米哈游 SDK 来不及把登录态写回注册表，
+        # 本地免密登录记录会丢（注册表还会留下 MIHOYOSDK_LOGOUT_RECORD=true）。
+        # 所以先备份当前登录态，再给原神留足自己退出的时间，只有它赖着不退才强杀。
+        try:
+            _glp_bak = sys.modules.get("game_launch_page") or sys.modules.get("src.game_launch_page")
+            if _glp_bak is None:
+                import game_launch_page as _glp_bak
+            if _glp_bak.backup_sdk():
+                _log("info", "已备份当前游戏登录态")
+        except Exception:
+            pass
         _log("info", "清场：结束残留的原神 / BetterGI 进程...")
         for pn in (genshin_proc, "YuanShen.exe", "GenshinImpact.exe", "BetterGI.exe"):
             try:
                 if find_proc(pn):
-                    kill_proc(pn, graceful=True)
+                    if pn in ("YuanShen.exe", "GenshinImpact.exe"):
+                        # 原神走正常退出才能让 SDK 落盘登录态：给 20 秒，超时才强杀
+                        kill_proc(pn, graceful=True, close_grace=20, wait_exit=20)
+                    else:
+                        kill_proc(pn, graceful=True)
             except Exception:
                 pass
         for _ in range(30):

@@ -13631,6 +13631,12 @@ class SchedGroupWorker(BaseWorker):
         # 拿不到档案才回退到下面的票据路径。清场已在 ① 做掉，此刻游戏没在跑，
         # 写注册表是安全的。
         use_registry = False
+        # 启动前的注册表值：清场已做完、游戏已退出，此刻读到的是上一个账号落盘后的
+        # 真实状态，用它作为「登录是否成功刷新了注册表」的比对基准。
+        try:
+            _pre_sdk = _glp.read_sdk()
+        except Exception:
+            _pre_sdk = b""
         try:
             sdk_blob = _glp.account_blob_for(acct) or b""
         except Exception:
@@ -13741,6 +13747,22 @@ class SchedGroupWorker(BaseWorker):
         if not stop.is_set():
             time.sleep(3)
         _log("info", "游戏已进入（本软件模式，跳过 UID 验证）")
+
+        # ── ⑤.5 走票据进来的，立刻把登录态存成该账号的档案 ──────────────
+        # 票据登录必然先让游戏退出登录，本地那份免密记录当场作废；但登录成功后
+        # SDK 会把该账号的登录态写回注册表。此刻读出来就是这份新密文，立刻归档，
+        # 下次启动走注册表换号，不再退登、不再丢记录。走注册表进来的不用存——
+        # 那份档案本来就是刚从它写回去的。
+        if not use_registry:
+            try:
+                _ok, _msg = _glp.archive_sdk_as_account(acct, prev_blob=_pre_sdk)
+                if _ok:
+                    _log("ok", f"已把本次登录态存为账号档案「{acct.get('name')}」，"
+                               f"下次启动走注册表换号，不会再清掉本地登录记录")
+                else:
+                    _log("warn", f"登录态存档未完成：{_msg}")
+            except Exception as _e:
+                _log("warn", f"登录态存档异常：{_e}")
 
         # ── ⑥ 必须重启 BetterGI 才能定向跑该账号的一条龙 ──────────────
         # 白屏阶段拉起的那次只做自动登录、不带配置名；只有带 onedragon 重启

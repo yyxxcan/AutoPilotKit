@@ -1410,6 +1410,42 @@ def decode_hutao_sdk(v) -> bytes:
     return raw
 
 
+def archive_sdk_as_account(acct, prev_blob=None) -> tuple:
+    """把当前注册表里的登录态存成该账号的命名档案，返回 (是否成功, 说明)。
+
+    为什么需要这一步：米游社票据登录会让游戏先对现有账号退出登录，本地那份
+    免密记录当场作废；但登录成功后 SDK 会把该账号的登录态重新写回注册表。
+    此刻读出来的就是这份新密文，立刻按账号名归档，下次启动就能走注册表换号，
+    不再退登、不再丢记录。等于用一次票据换来永久免登录损耗。
+
+    prev_blob 是启动前的注册表值。传了就要求当前值必须与它不同才算登录成功，
+    防止游戏还停在账号列表、注册表尚未刷新时把上一个账号的密文错存成本账号的
+    （串号）。这个判断不需要解密，比对字节即可。
+    """
+    if not isinstance(acct, dict):
+        return False, "账号信息无效"
+    name = _slug_name(acct.get("name") or "")
+    if not name:
+        name = _slug_name(acct.get("ltuid") or "")
+    if not name:
+        return False, "该账号没有可用的名称"
+    blob = read_sdk()
+    if not blob:
+        return False, "注册表里没有登录态"
+    if prev_blob is not None and bytes(blob) == bytes(prev_blob):
+        return False, "注册表登录态未发生变化，游戏可能还没登录成功"
+    if not _sdk_shape_ok(blob):
+        return False, "登录态长度与当前游戏版本不匹配"
+    path = os.path.join(_BAK_DIR, "{}.bin".format(name))
+    try:
+        os.makedirs(_BAK_DIR, exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(blob)
+    except Exception as exc:
+        return False, "写入档案失败：{}".format(exc)
+    return True, path
+
+
 def _sdk_shape_ok(blob: bytes) -> bool:
     """登录态能否直接写注册表：长度必须与当前注册表值同量级。
 
@@ -3259,12 +3295,27 @@ class GameLaunchPage(QWidget):
                 self._note("已按所选账号写回登录态，本次不再叠加米游社票据\r\n"
                            "（叠加会让游戏先退出登录，作废刚写入的登录态）")
 
-        # 2) 米游社票据：仅在没选账号档案时使用，作为兜底路径。
+        # 2) 米游社票据：仅在没选账号档案、且本地没有可保护的登录态时才用。
+        #
+        #    游戏收到 login_auth_ticket 后，一定先对当前账号做一次「退出登录」
+        #    再走票据。本地注册表里的免密记录就这样被作废了——这是丢记录的
+        #    唯一入口。所以只要本地已经有一份登录态，这里就绝不用票据：
+        #    宁可这次不换号，也不能把唯一一份记录毁掉。
+        #    真想换到别的账号，正确做法是给那个账号保存一份档案，然后在上面
+        #    选它——走注册表换号，全程没有退出登录这个动作。
         mihoyo = None
         if not switched and cfg.get("mihoyo_login"):
-            mihoyo = self._check_mihoyo(cfg)
-            if mihoyo is None:
-                return
+            try:
+                _has_local = bool(read_sdk())
+            except Exception:
+                _has_local = False
+            if _has_local:
+                self._note("本地已有免密登录记录，本次跳过米游社票据以保护它\r\n" +
+                           "要用米游社账号换号，请先在「检测账号」里为它保存一份档案")
+            else:
+                mihoyo = self._check_mihoyo(cfg)
+                if mihoyo is None:
+                    return
 
         # 3) 启动。仅兜底路径会换票据并加 login_auth_ticket=
         args = build_args(cfg)
@@ -3284,6 +3335,8 @@ class GameLaunchPage(QWidget):
                 self._note("米游社登录失败：未取到登录票据（stoken 可能已失效，请重新登录米游社）", True)
                 return
             args = (args + " " if args else "") + "login_auth_ticket=" + ticket
+        # 记下启动前的注册表值：票据登录成功后它会变，用这个变化判「真的登录进去了」
+        self._pre_sdk = read_sdk()
         rc = launch_game(exe, args)
         if rc <= 32:
             self._note("启动失败，系统返回错误码 {}（5=拒绝访问，需检查权限或安全软件拦截）".format(rc), True)
@@ -3308,6 +3361,12 @@ class GameLaunchPage(QWidget):
         self.btn_launch.setEnabled(False)
         self._wait_started_at = time.time()
         self._pending_bettergi = bool(cfg.get("bettergi"))
+        # 走票据进来的，等游戏真正登录成功后再把登录态存成该账号的档案。
+        # 走注册表进来的不用存，那份档案本来就是刚从它写回去的。
+        if mihoyo is not None:
+            self._pending_archive_acct = mihoyo
+            self._archive_ticks = 0
+            QTimer.singleShot(5000, self._poll_archive_acct)
 
     def _wait_window_then_bettergi(self):
         """与胡桃一致：等游戏主窗口真的出现后，再用 bettergi://start 触发 BetterGI 启动。
@@ -3333,6 +3392,40 @@ class GameLaunchPage(QWidget):
             self._note("等待游戏窗口超时，已跳过 BetterGI 联动", True)
             return
         QTimer.singleShot(400, self._wait_window_then_bettergi)
+
+    def _poll_archive_acct(self):
+        """票据登录成功后，把注册表里的新登录态存成该账号的命名档案。
+
+        只在票据路径挂这一条：走注册表换号进来的，档案本来就是刚从它写回去的，
+        没必要再存一遍。判定条件是「注册表值相对启动前变了」——没变说明游戏还停在
+        账号列表、还没真正登录，此时读到的多半是上一个账号的密文，存下去就是串号。
+        最多轮询 3 分钟，游戏中途退出就立即放弃。
+        """
+        acct = getattr(self, "_pending_archive_acct", None)
+        if not acct:
+            return
+        self._archive_ticks = int(getattr(self, "_archive_ticks", 0)) + 1
+        if self._archive_ticks > 36:
+            self._pending_archive_acct = None
+            return
+        if not game_running():
+            self._pending_archive_acct = None
+            return
+        try:
+            ok, msg = archive_sdk_as_account(acct, prev_blob=getattr(self, "_pre_sdk", None))
+        except Exception:
+            ok, msg = False, ""
+        if ok:
+            self._pending_archive_acct = None
+            name = _slug_name(acct.get("name") or "")
+            try:
+                self._load_accounts()
+            except Exception:
+                pass
+            self._note("已把本次登录态存为账号档案「{}」，下次启动可直接选它切号，"
+                       "不用再让游戏退出登录".format(name))
+            return
+        QTimer.singleShot(5000, self._poll_archive_acct)
 
     def _note(self, msg: str, error=False):
         """页面上只留一行状态提示（胡桃用对话框提示，不设日志面板）。"""

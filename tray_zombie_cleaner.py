@@ -114,6 +114,28 @@ MANAGED_PROC_NAMES = frozenset({
     "snap.hutao.remastered.fulltrust.exe",
 })
 
+# 系统外壳进程，任何情况下都不许当成清理目标。
+# 桌面/任务栏/输入法这些进程自己就挂托盘，一旦被误判成僵尸，用户看到的是
+# 「系统托盘整块没了」，代价远大于留一个僵尸图标。
+SYSTEM_PROC_NAMES = frozenset({
+    "explorer.exe",
+    "shellexperiencehost.exe",
+    "searchapp.exe",
+    "searchhost.exe",
+    "startmenuexperiencehost.exe",
+    "textinputhost.exe",
+    "runtimebroker.exe",
+    "applicationframehost.exe",
+    "dwm.exe",
+    "sihost.exe",
+    "ctfmon.exe",
+})
+
+# 存活保护开关的默认值：进程还活着 → 它的托盘图标就是活图标，一律不动。
+# 僵尸图标的定义是「进程已经退出、图标还留着」，所以「进程在跑」本身就是
+# 最强的一条反向判据，两个清理层都必须先过这一关再谈匹配。
+PROTECT_RUNNING_DEFAULT = True
+
 
 # --------------------------------------------------------------------- 数据结构
 
@@ -376,18 +398,42 @@ def list_notify_entries() -> Optional[List[NotifyEntry]]:
     return entries
 
 
-def _match_entry(entry: NotifyEntry, targets: set, names: set,
-                 allow_name_match: bool) -> bool:
-    """匹配规则：默认只认规范化全路径完全相等。"""
+def _match_reason(entry: NotifyEntry, targets: set, names: set,
+                  allow_name_match: bool, live: Optional[set] = None,
+                  protect_running: bool = PROTECT_RUNNING_DEFAULT) -> str:
+    """判断一条托盘记录该不该删，返回判定原因（空串 = 不是清理目标）。
+
+    返回值语义：
+      ""        不是目标程序，不碰
+      "running" 路径命中目标，但该程序当前还在运行 → 图标是活的，必须保留
+      "path"    路径命中目标且程序已退出 → 这就是僵尸记录，可删
+
+    「进程还在跑就保留」是这一层的硬护栏。旧实现只比路径不看存活，
+    于是 BetterGI / 胡桃 / TeyvatGuide 正在正常使用的时候，它们的托盘记录
+    也会被整条删掉，用户看到的就是「清理把别的软件的图标一起清了」。
+    僵尸图标本来就是「进程已退出、图标还留着」，进程在跑就不可能是僵尸。
+    """
     if not entry.norm_path:
-        return False
-    if entry.norm_path in targets:
-        return True
-    if os.path.basename(entry.norm_path).lower() in MANAGED_PROC_NAMES:
-        return True
-    if allow_name_match and os.path.basename(entry.norm_path) in names:
-        return True
-    return False
+        return ""
+    base = os.path.basename(entry.norm_path).lower()
+    hit = (entry.norm_path in targets
+           or base in MANAGED_PROC_NAMES
+           or (allow_name_match and base in names))
+    if not hit:
+        return ""
+    if base in SYSTEM_PROC_NAMES:
+        return ""                     # 系统外壳进程：永远不碰
+    if protect_running and live and base in live:
+        return "running"
+    return "path"
+
+
+def _match_entry(entry: NotifyEntry, targets: set, names: set,
+                 allow_name_match: bool, live: Optional[set] = None,
+                 protect_running: bool = PROTECT_RUNNING_DEFAULT) -> bool:
+    """匹配规则：默认只认规范化全路径完全相等。"""
+    return _match_reason(entry, targets, names, allow_name_match,
+                         live, protect_running) == "path"
 
 
 def _delete_notify_subkey(sub: str) -> None:
@@ -743,6 +789,34 @@ def _scan_wide_exe(raw: bytes) -> List[Tuple[int, str]]:
     return out
 
 
+def _pick_entry_exe(paths: Sequence[Tuple[int, str]], targets: set, names: set,
+                    allow_name_match: bool) -> str:
+    """从一枚托盘按钮的 TRAYDATA 扫描结果里挑出「唯一可信」的归属 exe。
+
+    旧实现直接取 paths[0]，等于按内存扫到的第一条字符串认归属：那条既可能
+    是残片，也可能是 szTip 之类字段里夹带的文字，更可能这枚按钮的 dwData
+    在当前 Windows 版本上压根不是标准 TRAYDATA。按第一条猜归属，结果就是
+    「清理别人的图标」。这里只在扫描结果里找命中目标集合的路径，并要求命中
+    的目标文件名只有一种；命中两种以上或一种都没有，返回空串让调用方跳过。
+    """
+    hits = {}
+    for _off, raw in paths:
+        exe = _expand_known_folder(raw)
+        norm = _norm_path(exe)
+        if not norm:
+            continue
+        base = os.path.basename(norm).lower()
+        if base in SYSTEM_PROC_NAMES:
+            continue
+        if not (norm in targets or base in MANAGED_PROC_NAMES
+                or (allow_name_match and base in names)):
+            continue
+        hits.setdefault(base, exe)
+    if len(hits) == 1:
+        return next(iter(hits.values()))
+    return ""
+
+
 def live_process_names() -> set:
     """当前存活进程的 exe 文件名集合（小写）。
 
@@ -789,7 +863,8 @@ def live_process_names() -> set:
 
 
 def _silent_layer(report: CleanReport, targets: set, names: set,
-                  allow_name_match: bool = False, dry_run: bool = False) -> bool:
+                  allow_name_match: bool = False, dry_run: bool = False,
+                  protect_running: bool = PROTECT_RUNNING_DEFAULT) -> bool:
     """跨进程精确删除僵尸托盘按钮，不结束 explorer。
 
     返回 True 表示「静默层可用且已处理」——上层必须跳过注册表删子项与 explorer 重启；
@@ -872,19 +947,24 @@ def _silent_layer(report: CleanReport, targets: set, names: set,
                 if not paths:
                     report.silent_unresolved += 1     # 解析不到归属，保守跳过
                     continue
-                exe = _expand_known_folder(paths[0][1])
+                exe = _pick_entry_exe(paths, targets, names, allow_name_match)
+                if not exe:
+                    # 这枚按钮的内存里找不到「唯一一条命中目标的完整路径」，
+                    # 说明拿到的不是标准 TRAYDATA（跨版本布局差异，或 dwData
+                    # 指向别的结构）。旧实现直接取第一条扫描结果当归属，
+                    # 那等于按随机字符串挑目标，会砍到别人的图标。宁可不动。
+                    report.silent_unresolved += 1
+                    continue
                 norm = _norm_path(exe)
-                base = os.path.basename(norm)
-                if not (norm in targets or base in MANAGED_PROC_NAMES
-                        or (allow_name_match and base in names)):
-                    continue                          # 不是目标程序，一律不碰
+                base = os.path.basename(norm).lower()
+                if base in SYSTEM_PROC_NAMES:
+                    continue                          # 系统外壳进程，永不碰
                 if base in live:
-                    # 同名进程还在（最典型：程序重启后，旧实例的图标没被回收）。
-                    # 该按钮的托盘窗口已经销毁，删它碰不到新实例的按钮——新按钮
-                    # 有自己的窗口句柄，会在上面的 IsWindow 分支被保留下来。
-                    # 老逻辑在这里一律跳过，等于程序每重启一次就永久多出一个清
-                    # 不掉的僵尸（BetterGI 反复启停时最容易踩到），这里改按僵尸
-                    # 处理，并单独计数写进报告。
+                    if protect_running:
+                        # 进程还活着：这枚图标是它在用的，不是僵尸，保留。
+                        report.silent_live += 1
+                        continue
+                    # 显式关掉存活保护时沿用旧语义（同名旧实例的残留按钮）。
                     dup_stale += 1
                 victims.append((i, exe, dwdata))
                 report.silent_zombies.append((area, exe))
@@ -1036,7 +1116,8 @@ def clean_tray_zombies(exe_paths: Optional[Sequence[str]] = None, *,
                        force_restart: bool = False,
                        dry_run: bool = False,
                        backup_dir: Optional[str] = None,
-                       silent: bool = True) -> CleanReport:
+                       silent: bool = True,
+                       protect_running: bool = PROTECT_RUNNING_DEFAULT) -> CleanReport:
     """清理托盘僵尸图标。
 
     清理范围：MANAGED_PROC_NAMES 三个受管程序（BetterGI / 胡桃工具箱 /
@@ -1055,6 +1136,9 @@ def clean_tray_zombies(exe_paths: Optional[Sequence[str]] = None, *,
     dry_run: 预演，只扫描不修改。
     backup_dir: 备份目录，默认 %LOCALAPPDATA%\\AutoPilotKit\\TrayIconBackup。
     silent: 是否先走静默层（跨进程删按钮，不重启 explorer），默认 True。
+    protect_running: 存活保护，默认 True。只清理「程序已经退出」留下的图标；
+        目标程序当前还活着就一律保留它的图标与注册表记录。关掉它等于回到
+        「只比路径不看存活」的旧行为，只在明确要清同名旧实例残留时才用。
     """
     rep = CleanReport(dry_run=dry_run)
 
@@ -1082,19 +1166,40 @@ def clean_tray_zombies(exe_paths: Optional[Sequence[str]] = None, *,
         rep.key_exists = True
     rep.scanned = len(entries)
 
+    # 存活名单整轮只取一次：注册表层以前完全不看进程状态，只要路径像目标就删，
+    # 于是 BetterGI / 胡桃正在运行时它们的托盘记录照样被清掉。现在先取一份
+    # 存活进程名，命中目标但进程还在跑的一律保留。
+    live = live_process_names() if protect_running else set()
+    live_ok = bool(live)
+    if protect_running and not live_ok:
+        rep.notes.append("进程列表枚举失败：注册表层本轮放弃删除"
+                         "（判不了存活就不动手，宁可留僵尸）")
+
     for entry in entries:
         if entry.reason:
             rep.skipped.append((entry.subkey, entry.reason))
-        elif _match_entry(entry, targets, names, allow_name_match):
-            rep.matched.append((entry.subkey, entry.raw_path))
+            continue
+        why = _match_reason(entry, targets, names, allow_name_match,
+                            live, protect_running)
+        if why == "path":
+            if protect_running and not live_ok:
+                rep.skipped.append(
+                    (entry.subkey, "live-list-failed: %s" % entry.raw_path))
+            else:
+                rep.matched.append((entry.subkey, entry.raw_path))
+        elif why == "running":
+            rep.skipped.append((entry.subkey, "running-keep: %s" % entry.raw_path))
         else:
             rep.skipped.append((entry.subkey, "path-mismatch: %s" % entry.raw_path))
+    if any(why.startswith("running-keep") for _sub, why in rep.skipped):
+        rep.notes.append("有目标程序当前仍在运行：它的托盘记录已保留，不做任何删除")
 
     # --- 静默层：能解析出托盘按钮归属就走这条，删完即返回，不碰注册表、不重启 explorer
     silent_ok = False
     if silent:
         try:
-            silent_ok = _silent_layer(rep, targets, names, allow_name_match, dry_run)
+            silent_ok = _silent_layer(rep, targets, names, allow_name_match,
+                                      dry_run, protect_running=protect_running)
         except Exception as exc:              # 静默层任何异常都不许影响后面的分流
             rep.silent_error = "静默层异常: %s" % exc
             silent_ok = False
@@ -1223,6 +1328,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--backup-dir", metavar="DIR", help="备份目录")
     parser.add_argument("--restore-traynotify", metavar="JSON",
                         help="从备份 JSON 写回 TrayNotify 缓存（回滚）")
+    parser.add_argument("--force-running", action="store_true",
+                        help="关闭存活保护（只比路径、不看进程是否在跑；"
+                             "会清掉正在运行程序的图标，仅在明确要清同名旧实例残留时用）")
     args = parser.parse_args(argv)
 
     if args.restore_traynotify:
@@ -1239,6 +1347,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         dry_run=args.dry_run,
         backup_dir=args.backup_dir,
         silent=not args.no_silent,
+        protect_running=not args.force_running,
     )
     print(rep.summary())
     if rep.errors:

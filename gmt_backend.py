@@ -8799,7 +8799,7 @@ _TRAY_CLEAN_LAST = [0.0]
 
 def async_clean_tray_residue(log_func=None, extra_exes=None,
                              delay=2.0, min_interval=60.0,
-                             restart_explorer=False):
+                             restart_explorer=False, protect_running=True):
     """异步清理托盘残留僵尸图标，不阻塞调用线程、不影响任务耗时。
 
     为什么必须异步：清理若需要重启 explorer 时，全程 3~8 秒且含多次 sleep。
@@ -8820,6 +8820,11 @@ def async_clean_tray_residue(log_func=None, extra_exes=None,
     log_func：仅为兼容既有调用签名保留，清理过程不输出任何日志（不打 UI 日志、
     不写 tray_clean_*.log，子进程 stdout/stderr 一律丢弃）。
 
+    protect_running：存活保护，默认 True，与 clean_tray_zombies 同名参数同义。
+    目标程序当前还活着就保留它的托盘图标与注册表记录，只清「已经退出」的残留。
+    本函数是本项目所有托盘清理的唯一出口，线程分支与子进程分支都按这个值走，
+    调用方（手动停止 / 正常收尾 / 异常兜底 / 调度器任务 / 定时任务）一处不漏。
+
     返回是否真正发起了清理（未发起时返回 False，调用方无需处理）。
     """
     now = _time.time()
@@ -8836,9 +8841,13 @@ def async_clean_tray_residue(log_func=None, extra_exes=None,
             try:
                 _time.sleep(max(0.0, delay))
                 import tray_zombie_cleaner as _tzc
+                # protect_running：只处理「进程已经退出」的残留图标，
+                # 目标程序当前还活着就一律保留。这条对每个清理入口一致，
+                # 不因走线程还是子进程而不同。
                 _tzc.clean_tray_zombies(
                     [p for p in (extra_exes or []) if p] or None,
-                    restart_explorer=restart_explorer, silent=True)
+                    restart_explorer=restart_explorer, silent=True,
+                    protect_running=protect_running)
             except Exception:
                 pass
 
@@ -8874,6 +8883,10 @@ def async_clean_tray_residue(log_func=None, extra_exes=None,
     # 默认不重启 explorer；只有设置项显式开启时才让子进程带这个开关。
     if restart_explorer:
         exe_args.append("--restart-explorer")
+    # 存活保护：默认开启，命令行只有 --force-running 能关掉。
+    # 子进程 / 线程 / 直接调用三条路必须一致 —— 目标程序还活着就绝不动它的图标。
+    if not protect_running:
+        exe_args.append("--force-running")
 
     def _launch():
         # import 也放在子线程里：tray_zombie_cleaner 首次导入约 200ms，

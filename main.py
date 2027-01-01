@@ -1,12 +1,12 @@
 ﻿# -*- coding: utf-8 -*-
 """
-AutoPilotKit 1.0.03 —— 首页界面复刻（设计稿像素级还原版）
+AutoPilotKit 1.0.04 —— 首页界面复刻（设计稿像素级还原版）
 设计稿: 首页.jpg (1366x768)
 基于 PySide6 (Qt for Python)
 """
 # ---------------- 产品标识：改名/升版只改这两行 ----------------
 APP_NAME = "AutoPilotKit"
-APP_VERSION = "1.0.03"
+APP_VERSION = "1.0.04"
 APP_TITLE = f"{APP_NAME} {APP_VERSION}"
 
 import sys

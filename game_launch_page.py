@@ -3453,17 +3453,26 @@ class GameLaunchPage(QWidget):
             pass
         backup_sdk()
 
-        # 1) 切号（可选）：与胡桃完全同一条路——把该账号的注册表密文原样写回去，
-        #    不退出登录、不经过账号列表，游戏起来就是这个人。
+        # 1) 米游社票据：照旧的方式，用当前米游社账号换 login_auth_ticket，
+        #    游戏带着票据起来直接登录这个人。开启这个开关就一定走票据，
+        #    不再因为「注册表里已经有免密记录」而跳过。
         #
-        #    顺序很重要，必须排在票据判定之前：注册表密文本身就代表「以该账号
-        #    登录」，若再叠一个 login_auth_ticket，游戏会先对现有账号做一次
-        #    「退出登录」再走票据，等于把刚写好的登录态当场作废，并在注册表里
-        #    留下 MIHOYOSDK_LOGOUT_RECORD=true。所以选了账号档案就只走注册表，
-        #    不再叠票据；票据只在没选档案时作为兜底。
+        #    游戏收到票据后，会先对当前账号做一次「退出登录」再走票据，这一步
+        #    会作废注册表里那份密文。今天修的就是它不再丢：票据启动前把原密文
+        #    另存一份（_restore_sdk_blob），游戏退出后由 _finish_launch_guard()
+        #    先把新登录态归档成该账号的档案、再把原密文写回去。所以照旧用米游社
+        #    账号登录，退出之后游戏自身存的那份记录依然在。
+        mihoyo = None
+        if cfg.get("mihoyo_login"):
+            mihoyo = self._check_mihoyo(cfg)
+            if mihoyo is None:
+                return
+
+        # 2) 切号（可选，兜底）：只有没走米游社票据时，才把所选账号的注册表
+        #    密文原样写回去——不退出登录、不经过账号列表，游戏起来就是这个人。
+        #    走票据时绝不叠加这个动作，两者叠在一起等于刚写好就被票据作废。
         acct_key = cfg.get("acct") or ""
-        switched = False
-        if acct_key.startswith("file:"):
+        if acct_key.startswith("file:") and mihoyo is None:
             path = acct_key[5:]
             try:
                 with open(path, "rb") as fp:
@@ -3483,34 +3492,8 @@ class GameLaunchPage(QWidget):
             if not write_sdk(blob):
                 self._note("登录状态写入失败，已中止启动", True)
                 return
-            switched = True
-            if cfg.get("mihoyo_login"):
-                self._note("已按所选账号写回登录态，本次不再叠加米游社票据\r\n"
-                           "（叠加会让游戏先退出登录，作废刚写入的登录态）")
 
-        # 2) 米游社票据：仅在没选账号档案、且本地没有可保护的登录态时才用。
-        #
-        #    游戏收到 login_auth_ticket 后，一定先对当前账号做一次「退出登录」
-        #    再走票据。本地注册表里的免密记录就这样被作废了——这是丢记录的
-        #    唯一入口。所以只要本地已经有一份登录态，这里就绝不用票据：
-        #    宁可这次不换号，也不能把唯一一份记录毁掉。
-        #    真想换到别的账号，正确做法是给那个账号保存一份档案，然后在上面
-        #    选它——走注册表换号，全程没有退出登录这个动作。
-        mihoyo = None
-        if not switched and cfg.get("mihoyo_login"):
-            try:
-                _has_local = bool(read_sdk())
-            except Exception:
-                _has_local = False
-            if _has_local:
-                self._note("本地已有免密登录记录，本次跳过米游社票据以保护它\r\n" +
-                           "要用米游社账号换号，请先在「检测账号」里为它保存一份档案")
-            else:
-                mihoyo = self._check_mihoyo(cfg)
-                if mihoyo is None:
-                    return
-
-        # 3) 启动。仅兜底路径会换票据并加 login_auth_ticket=
+        # 3) 启动。走米游社时换票据并加 login_auth_ticket=
         # 胡桃 WindowsHDR handler 同款：启动前把 HDR 标记写进注册表
         if bool(cfg.get("hdr_on")):
             _hdr_ok, _hdr_err = set_windows_hdr(exe)

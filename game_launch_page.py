@@ -185,6 +185,9 @@ _REG_VAL_OS = "MIHOYOSDK_ADL_PROD_OVERSEA_h1158948810"
 
 _EXE_NAMES = ("YuanShen.exe", "GenshinImpact.exe")
 
+# 胡桃 RegistryInterop.SetWindowsHDR 用的值名：国服与国际服同名，挂在各自游戏键下
+_REG_HDR_VAL = "WINDOWS_HDR_ON_h3132281285"
+
 # 服务器方案：key -> (channel, sub_channel, is_oversea, 显示名)
 # 数值依据胡桃 KnownLaunchSchemes.cs:13 / :21 / :29
 # （见 output\胡桃切服务器功能接入分析.md 第二章）。
@@ -232,6 +235,8 @@ _DEFAULT_CFG = {
     "bettergi_exe": "",        # BetterGI 主程序路径（空则回主程序配置 / 常见安装位）
     "server": "",              # "" = 不干预（保持 config.ini 现值）；否则为 _SERVER_SCHEMES 的 key
     "server_backup": True,     # 改 config.ini 前是否备份到 data/game_launch_backup/
+    "hdr_on": False,           # 启动前写 WINDOWS_HDR_ON=1（同胡桃 WindowsHDR handler）
+    "starward_pt": False,      # 启动后拉起 starward://playtime/<biz>（同胡桃 Starward handler）
 }
 
 
@@ -2014,6 +2019,54 @@ def launch_bettergi_by_uri() -> tuple:
         return False, str(exc)
 
 
+def _reg_key_for_exe(exe) -> str:
+    """按本次要启动的 exe 判国服/国际服注册表键（胡桃按 TargetScheme.IsOversea 判，同一口径）。"""
+    if os.path.basename(str(exe or "")).lower() == "genshinimpact.exe":
+        return _REG_KEY_OS
+    return _REG_KEY_CN
+
+
+def set_windows_hdr(exe) -> tuple:
+    """胡桃 RegistryInterop.SetWindowsHDR：往对应游戏的注册表写 WINDOWS_HDR_ON=1。
+
+    胡桃只写 1、不写 0，关 HDR 交给游戏自己的画面设置，这里保持同一口径。
+    """
+    key = _reg_key_for_exe(exe)
+    try:
+        import winreg
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, key, 0,
+                                winreg.KEY_SET_VALUE) as k:
+            winreg.SetValueEx(k, _REG_HDR_VAL, 0, winreg.REG_DWORD, 1)
+        return True, ""
+    except Exception as exc:
+        return False, str(exc)
+
+
+def launch_starward_playtime(exe) -> tuple:
+    """胡桃 LaunchExecutionStarwardPlayTimeStatisticsHandler：拉起 starward://playtime/<biz>。"""
+    biz = "hk4e_global" if _reg_key_for_exe(exe) == _REG_KEY_OS else "hk4e_cn"
+    uri = "starward://playtime/" + biz
+    try:
+        os.startfile(uri)
+        return True, uri
+    except Exception as exc:
+        return False, str(exc)
+
+
+def launch_bettergi_exe(path) -> tuple:
+    """胡桃的自定义路径分支：配了 BetterGI 主程序就直接起 exe，不再走 bettergi://start。"""
+    exe = str(path or "").strip()
+    if not exe:
+        return False, "路径为空"
+    if not os.path.isfile(exe):
+        return False, "文件不存在"
+    try:
+        subprocess.Popen([exe], cwd=os.path.dirname(exe) or None)
+        return True, ""
+    except Exception as exc:
+        return False, str(exc)
+
+
 def game_window_ready() -> bool:
     """游戏主窗口出现：胡桃在此时才拉起 BetterGI（原神窗口类名 UnityWndClass）。"""
     try:
@@ -2895,6 +2948,12 @@ class GameLaunchPage(QWidget):
             "显示器", self._cfg.get("mon_on"), self.cb_mon, "-monitor")
         card.v.addLayout(row)
 
+        # 胡桃 WindowsHDR handler 同款：启动前写 WINDOWS_HDR_ON=1（不是命令行参数，
+        # 所以不受命令行总开关禁用）
+        self.sw_hdr, row = self._param_row(
+            "Windows HDR", self._cfg.get("hdr_on", False), None, _REG_HDR_VAL)
+        card.v.addLayout(row)
+
         # 总开关关闭时禁用全部参数控件（等价胡桃 SettingsExpander.ItemsEnabled）
         self._arg_ctrls = [self.sw_popup, self.sw_exclusive, self.sw_fullscreen,
                            self.sw_ptype, self.cb_ptype, self.cb_res,
@@ -2943,18 +3002,46 @@ class GameLaunchPage(QWidget):
         self._save_ui()
 
     def _card_auto(self):
-        """自动化任务：Better GI 联动。"""
+        """自动化任务：Better GI 联动 + 外部工具挂接（口径与胡桃 handler 一致）。"""
         card = _Card("自动化任务", self)
         self.sw_bettergi, row = self._switch_row(
             "Better GI 联动", self._cfg.get("bettergi", True))
         card.v.addLayout(row)
+
+        # 胡桃的分支：配了主程序就直接起 exe，没配才走 bettergi://start
+        self.ed_bgpath = QLineEdit()
+        self.ed_bgpath.setText(str(self._cfg.get("bettergi_exe") or ""))
+        self.ed_bgpath.setPlaceholderText("留空则通过 bettergi://start 协议触发")
+        self.ed_bgpath.setFixedHeight(26)
+        _style_input(self.ed_bgpath)
+        self.ed_bgpath.editingFinished.connect(lambda: self._save_ui())
+        card.v.addLayout(self._row("BetterGI 路径", self.ed_bgpath, 96))
+
         self.lab_bettergi = _Label("", size=11, color_key="C_HINT", wrap=True)
         card.v.addWidget(self.lab_bettergi)
+
+        # 胡桃 Starward 时长统计 handler 同款：进程起来后拉起 starward://playtime/<biz>
+        self.sw_starward, row = self._switch_row(
+            "Starward 时长统计", self._cfg.get("starward_pt", False))
+        card.v.addLayout(row)
         self._refresh_bettergi_hint()
         return card
 
     def _refresh_bettergi_hint(self):
-        """说明联动方式：与胡桃一样通过 bettergi://start 触发，必须已注册协议。"""
+        """说明联动方式：配了主程序就直接起 exe，没配才走 bettergi://start（同胡桃）。"""
+        _ed = getattr(self, "ed_bgpath", None)
+        _p = str(_ed.text() or "").strip() if _ed is not None else ""
+        if not _p:
+            _p = str(self._cfg.get("bettergi_exe") or "").strip()
+        if _p:
+            if os.path.isfile(_p):
+                self.lab_bettergi.setText("游戏窗口出现后直接启动：{}".format(_p))
+                self.lab_bettergi.set_color_key("C_HINT")
+            else:
+                self.lab_bettergi.setText(
+                    "填写的 BetterGI 路径不存在，仍会回退到 bettergi://start")
+                self.lab_bettergi.set_color_key("C_DEL")
+            return
         cmd = bettergi_protocol()
         exe = _bettergi_exe() or cmd
         if cmd:
@@ -3270,6 +3357,15 @@ class GameLaunchPage(QWidget):
         cfg["acct"] = self.cb_acct.currentData() or ""
         cfg["mihoyo_login"] = bool(self.sw_mihoyo.isChecked())
         cfg["bettergi"] = bool(self.sw_bettergi.isChecked())
+        _sw_hdr = getattr(self, "sw_hdr", None)
+        if _sw_hdr is not None:
+            cfg["hdr_on"] = bool(_sw_hdr.isChecked())
+        _sw_sw = getattr(self, "sw_starward", None)
+        if _sw_sw is not None:
+            cfg["starward_pt"] = bool(_sw_sw.isChecked())
+        _ed_bg = getattr(self, "ed_bgpath", None)
+        if _ed_bg is not None:
+            cfg["bettergi_exe"] = str(_ed_bg.text() or "").strip()
         _cb_srv = getattr(self, "cb_server", None)
         cfg["server"] = str(_cb_srv.currentData() or "") if _cb_srv is not None else ""
         return cfg
@@ -3415,6 +3511,12 @@ class GameLaunchPage(QWidget):
                     return
 
         # 3) 启动。仅兜底路径会换票据并加 login_auth_ticket=
+        # 胡桃 WindowsHDR handler 同款：启动前把 HDR 标记写进注册表
+        if bool(cfg.get("hdr_on")):
+            _hdr_ok, _hdr_err = set_windows_hdr(exe)
+            self._note("已写入 Windows HDR 开启标记" if _hdr_ok
+                       else "写入 Windows HDR 标记失败：{}".format(_hdr_err),
+                       not _hdr_ok)
         args = build_args(cfg)
         if mihoyo is not None and not bool(cfg.get("args_on", True)):
             # 胡桃里票据是拼在参数串里的，总开关关掉就不传（与它保持一致）
@@ -3434,11 +3536,20 @@ class GameLaunchPage(QWidget):
             args = (args + " " if args else "") + "login_auth_ticket=" + ticket
         # 记下启动前的注册表值：票据登录成功后它会变，用这个变化判「真的登录进去了」
         self._pre_sdk = read_sdk()
+        # 票据路径另留一份「启动前原样」：游戏退出后要写回去（胡桃 AfterAsync 同款）
+        self._restore_sdk_blob = (self._pre_sdk or b"") if mihoyo is not None else None
         rc = launch_game(exe, args)
         if rc <= 32:
             self._note("启动失败，系统返回错误码 {}（5=拒绝访问，需检查权限或安全软件拦截）".format(rc), True)
             return
         self._note("已发出启动请求，等待游戏进程出现…")
+        # 胡桃 Starward 时长统计 handler 同款：进程起来后拉起 starward://playtime/<biz>
+        if bool(cfg.get("starward_pt")):
+            _sw_ok, _sw_x = launch_starward_playtime(exe)
+            self._note("已拉起 Starward 时长统计：{}".format(_sw_x) if _sw_ok
+                       else "Starward 时长统计未启动：{}（需先安装 Starward 并注册协议）"
+                            .format(_sw_x),
+                       not _sw_ok)
         # 同胡桃：每次启动都把当前宽高记进「宽高比」历史，下次下拉直接选
         _w = str(cfg.get("width") or "").strip()
         _h = str(cfg.get("height") or "").strip()
@@ -3478,6 +3589,14 @@ class GameLaunchPage(QWidget):
             return
         if game_window_ready():
             self._bg_pending = False
+            ok, err = False, ""
+            _bgp = str(self._cfg.get("bettergi_exe") or "").strip()
+            if _bgp:
+                ok, err = launch_bettergi_exe(_bgp)
+                if ok:
+                    self._note("已直接启动 BetterGI：{}".format(_bgp))
+                    return
+                self._note("按配置路径启动 BetterGI 失败：{}，改用协议触发".format(err), True)
             ok, err = launch_bettergi_by_uri()
             if ok:
                 self._note("已通过 bettergi://start 触发 BetterGI 启动")
@@ -3491,38 +3610,85 @@ class GameLaunchPage(QWidget):
         QTimer.singleShot(400, self._wait_window_then_bettergi)
 
     def _poll_archive_acct(self):
-        """票据登录成功后，把注册表里的新登录态存成该账号的命名档案。
+        """票据路径专用：游戏还在跑就先归档，游戏一退出就收尾还原。
 
         只在票据路径挂这一条：走注册表换号进来的，档案本来就是刚从它写回去的，
         没必要再存一遍。判定条件是「注册表值相对启动前变了」——没变说明游戏还停在
         账号列表、还没真正登录，此时读到的多半是上一个账号的密文，存下去就是串号。
-        最多轮询 3 分钟，游戏中途退出就立即放弃。
+
+        还原那一步对齐胡桃 AfterAsync：票据登录不留痕，游戏退出后把启动前那份密文
+        原样写回去。顺序不能反——必须先归档新密文，再还原旧的，否则新账号就丢了。
         """
         acct = getattr(self, "_pending_archive_acct", None)
-        if not acct:
-            return
-        self._archive_ticks = int(getattr(self, "_archive_ticks", 0)) + 1
-        if self._archive_ticks > 36:
-            self._pending_archive_acct = None
+        restore = getattr(self, "_restore_sdk_blob", None)
+        if not acct and restore is None:
             return
         if not game_running():
-            self._pending_archive_acct = None
+            self._finish_launch_guard()
             return
-        try:
-            ok, msg = archive_sdk_as_account(acct, prev_blob=getattr(self, "_pre_sdk", None))
-        except Exception:
-            ok, msg = False, ""
-        if ok:
-            self._pending_archive_acct = None
-            name = _slug_name(acct.get("name") or "")
+        if acct:
+            ok = False
             try:
-                self._load_accounts()
+                ok, _msg = archive_sdk_as_account(
+                    acct, prev_blob=getattr(self, "_pre_sdk", None))
             except Exception:
-                pass
-            self._note("已把本次登录态存为账号档案「{}」，下次启动可直接选它切号，"
-                       "不用再让游戏退出登录".format(name))
+                ok = False
+            if ok:
+                self._pending_archive_acct = None
+                name = _slug_name(acct.get("name") or "")
+                try:
+                    self._load_accounts()
+                except Exception:
+                    pass
+                self._note("已把本次登录态存为账号档案「{}」，下次启动可直接选它切号，"
+                           "不用再让游戏退出登录".format(name))
+        self._archive_ticks = int(getattr(self, "_archive_ticks", 0)) + 1
+        if self._archive_ticks >= 4320:
+            # 6 小时兜底：游戏一直不退，也不能永久挂着一个定时器
+            self._finish_launch_guard()
             return
         QTimer.singleShot(5000, self._poll_archive_acct)
+
+    def _finish_launch_guard(self):
+        """游戏已退出：先把票据登录出来的新账号存成档案，再把启动前的登录态写回去。"""
+        acct = getattr(self, "_pending_archive_acct", None)
+        restore = getattr(self, "_restore_sdk_blob", None)
+        self._pending_archive_acct = None
+        self._restore_sdk_blob = None
+        if acct:
+            ok = False
+            try:
+                ok, _msg = archive_sdk_as_account(
+                    acct, prev_blob=getattr(self, "_pre_sdk", None))
+            except Exception:
+                ok = False
+            if ok:
+                try:
+                    self._load_accounts()
+                except Exception:
+                    pass
+                self._note("已把本次登录态存为账号档案「{}」".format(
+                    _slug_name(acct.get("name") or "")))
+        if not restore:
+            return
+        try:
+            cur = read_sdk()
+        except Exception:
+            cur = b""
+        if cur == restore:
+            return
+        # 写回会盖掉当前值，先落一份持久保底（未认领档案永久保留）
+        try:
+            ensure_sdk_saved()
+        except Exception:
+            pass
+        try:
+            if write_sdk(restore):
+                self._note("游戏已退出，注册表登录态已还原为启动前那份")
+            else:
+                self._note("还原启动前登录态失败，当前登录态已留存到备份目录", True)
+        except Exception as exc:
+            self._note("还原启动前登录态异常：{}".format(exc), True)
 
     def _note(self, msg: str, error=False):
         """页面上只留一行状态提示（胡桃用对话框提示，不设日志面板）。"""

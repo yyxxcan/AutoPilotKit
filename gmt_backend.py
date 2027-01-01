@@ -13840,6 +13840,32 @@ class SchedGroupWorker(BaseWorker):
             _log("info", "关闭原神...")
             kill_proc(genshin_proc)
             time.sleep(3)
+
+        # ── ⑧ 退出后还原（对齐胡桃 LaunchExecutionGameIdentityHandler.AfterAsync）──
+        # 走票据进来的：游戏一退出就把启动前那份注册表密文原样写回去，票据登录不留痕。
+        # 走注册表换号的绝不能还原——那份密文就是用户这次要的账号。
+        # 顺序死守「先归档新登录态、再还原旧的」，反过来新账号会被写没。
+        if not use_registry and _pre_sdk:
+            try:
+                if find_proc(genshin_proc):
+                    _log("info", "原神仍在运行，本次不还原注册表登录态"
+                                 "（下次任务清场前还会再保一次底）")
+                else:
+                    _cur = _glp.read_sdk()
+                    if _cur and _cur != _pre_sdk:
+                        _log("info", "游戏已退出，正在把注册表登录态还原为启动前那份...")
+                        try:
+                            _kept2 = _glp.ensure_sdk_saved()
+                            if _kept2:
+                                _log("info", f"当前登录态已留存：{os.path.basename(_kept2)}")
+                        except Exception:
+                            pass
+                        if _glp.write_sdk(_pre_sdk):
+                            _log("ok", "注册表登录态已还原为启动前那份")
+                        else:
+                            _log("warn", "还原启动前登录态失败，当前值已留存到备份目录")
+            except Exception as _e:
+                _log("warn", f"还原注册表登录态异常：{_e}")
         return ok
 
     def _run_task_tgcdp(self, gi_exe, gi_config, genshin_proc, timeout,

@@ -32,8 +32,9 @@
   结束失败就不会再拉起多余的 explorer 实例，成功结束则一定拉回来，不留裸桌面。
 * Win11 上第一层未匹配时默认【不做】Win10 兜底，避免白白重置整机布局；
   现在进一步：任何系统上都不执行全局兜底，静默层处理不了就只报告原因退出。
-* 清理范围固定为 MANAGED_PROC_NAMES 三个受管程序（BetterGI / 胡桃工具箱 /
-  TeyvatGuide），不再把当前进程自身（源码运行时即 python.exe）当目标。
+* 清理范围固定为 MANAGED_PROC_NAMES 两个受管程序（BetterGI / TeyvatGuide），
+  不再把当前进程自身（源码运行时即 python.exe）当目标。
+  胡桃工具箱已不在范围内：用户不再使用它，多一个名字就多一分误清风险。
 * 默认只做规范化绝对路径完全相等匹配；allow_name_match 仅比文件名，有误删风险。
 * 删除前先备份：reg export 整个父键 + TrayNotify 原始字节(JSON/base64)，可回滚。
 
@@ -110,8 +111,6 @@ RESTART_MIN_INTERVAL = 1800.0
 MANAGED_PROC_NAMES = frozenset({
     "bettergi.exe",
     "teyvatguide.exe",
-    "snap.hutao.remastered.exe",
-    "snap.hutao.remastered.fulltrust.exe",
 })
 
 # 系统外壳进程，任何情况下都不许当成清理目标。
@@ -258,7 +257,7 @@ def collect_target_exes(extra: Optional[Sequence[str]] = None) -> List[str]:
     历史上这里会自动把 sys.executable 与当前进程映像路径塞进目标集合，
     源码运行时那等于 python.exe——机器上任何用同一解释器跑的托盘程序都会
     被当成清理目标，属于明确的误清。现在只认调用方显式传入的路径；
-    真正的清理范围由 MANAGED_PROC_NAMES 三个受管程序名决定。
+    真正的清理范围由 MANAGED_PROC_NAMES 两个受管程序名决定。
     """
     raw: List[str] = [p for p in (extra or []) if p]
 
@@ -409,7 +408,7 @@ def _match_reason(entry: NotifyEntry, targets: set, names: set,
       "path"    路径命中目标且程序已退出 → 这就是僵尸记录，可删
 
     「进程还在跑就保留」是这一层的硬护栏。旧实现只比路径不看存活，
-    于是 BetterGI / 胡桃 / TeyvatGuide 正在正常使用的时候，它们的托盘记录
+    于是 BetterGI / TeyvatGuide 正在正常使用的时候，它们的托盘记录
     也会被整条删掉，用户看到的就是「清理把别的软件的图标一起清了」。
     僵尸图标本来就是「进程已退出、图标还留着」，进程在跑就不可能是僵尸。
     """
@@ -862,6 +861,46 @@ def live_process_names() -> set:
     return names
 
 
+def _plan_victims(candidates: Sequence[Tuple[int, str, str, bool]],
+                  live: set, protect_running: bool = PROTECT_RUNNING_DEFAULT
+                  ) -> Tuple[List[Tuple[int, str]], int, int]:
+    """把候选按钮分成「可以删」与「保留」，删除判定全部集中在这里。
+
+    candidates 每项是 (按钮序号, 归属 exe, 归一化文件名, 图标窗口是否有效)。
+
+    判定顺序：
+    1. 图标窗口仍然有效 → 这是程序正在用的图标，永远不删。
+    2. 程序已经退出 → 僵尸按钮，删。
+    3. 程序还在跑，但同一程序另有一枚健康图标 → 删这枚失效的。
+       这就是用户说的「透明、点了没反应的图标」：程序重启过一次，旧按钮的
+       托盘窗口销毁了，按钮本身还挂在工具栏上。
+    4. 程序还在跑，又找不到它的健康图标 → 判不清是谁的，保留不动。
+
+    返回 (可删列表, 因判不清而保留的数量, 重启残留数量)。
+    """
+    alive_icons: dict = {}
+    for _i, _exe, base, alive in candidates:
+        if alive:
+            alive_icons[base] = alive_icons.get(base, 0) + 1
+
+    victims: List[Tuple[int, str]] = []
+    kept_live = 0
+    dup_stale = 0
+    for i, exe, base, alive in candidates:
+        if alive:
+            continue
+        if base in live:
+            if alive_icons.get(base, 0) > 0:
+                dup_stale += 1
+            elif protect_running:
+                kept_live += 1
+                continue
+            else:
+                dup_stale += 1
+        victims.append((i, exe))
+    return victims, kept_live, dup_stale
+
+
 def _silent_layer(report: CleanReport, targets: set, names: set,
                   allow_name_match: bool = False, dry_run: bool = False,
                   protect_running: bool = PROTECT_RUNNING_DEFAULT) -> bool:
@@ -907,7 +946,7 @@ def _silent_layer(report: CleanReport, targets: set, names: set,
         if "SysPager" in _ancestor_classes(tb):
             report.notes.append("跳过系统图标区工具栏（音量/网络/电源），永不操作")
             continue
-        victims: List[Tuple[int, str, int]] = []
+        victims: List[Tuple[int, str]] = []
         pid = _window_pid(tb)
         handle = k32.OpenProcess(access, False, pid)
         if not handle:
@@ -925,6 +964,7 @@ def _silent_layer(report: CleanReport, targets: set, names: set,
             if not remote_btn:
                 report.silent_error = "%s工具栏申请远程内存失败" % area
                 continue
+            candidates: List[Tuple[int, str, str, bool]] = []
             for i in range(total):
                 if not u32.SendMessageW(tb, _TB_GETBUTTON, i, ctypes.c_void_p(remote_btn)):
                     report.silent_unresolved += 1
@@ -940,33 +980,27 @@ def _silent_layer(report: CleanReport, targets: set, names: set,
                 # 一道判据：实测托盘上每个活图标的这个句柄都能通过 IsWindow。
                 hwnd_raw = _read_remote(handle, dwdata, 8) if dwdata else b""
                 tray_hwnd = int.from_bytes(hwnd_raw, "little") if len(hwnd_raw) >= 8 else 0
-                if tray_hwnd and u32.IsWindow(tray_hwnd):
-                    report.silent_live += 1
-                    continue
-                paths = _scan_wide_exe(_read_remote(handle, dwdata, 1024))
-                if not paths:
-                    report.silent_unresolved += 1     # 解析不到归属，保守跳过
-                    continue
-                exe = _pick_entry_exe(paths, targets, names, allow_name_match)
+                alive_icon = bool(tray_hwnd and u32.IsWindow(tray_hwnd))
+                paths = _scan_wide_exe(_read_remote(handle, dwdata, 1024)) if dwdata else []
+                exe = _pick_entry_exe(paths, targets, names, allow_name_match) if paths else ""
                 if not exe:
-                    # 这枚按钮的内存里找不到「唯一一条命中目标的完整路径」，
-                    # 说明拿到的不是标准 TRAYDATA（跨版本布局差异，或 dwData
-                    # 指向别的结构）。旧实现直接取第一条扫描结果当归属，
-                    # 那等于按随机字符串挑目标，会砍到别人的图标。宁可不动。
-                    report.silent_unresolved += 1
+                    if alive_icon:
+                        report.silent_live += 1       # 活图标：认不出归属也不删
+                    else:
+                        report.silent_unresolved += 1  # 窗口已销毁又认不出归属，保守跳过
                     continue
-                norm = _norm_path(exe)
-                base = os.path.basename(norm).lower()
+                base = os.path.basename(_norm_path(exe)).lower()
                 if base in SYSTEM_PROC_NAMES:
                     continue                          # 系统外壳进程，永不碰
-                if base in live:
-                    if protect_running:
-                        # 进程还活着：这枚图标是它在用的，不是僵尸，保留。
-                        report.silent_live += 1
-                        continue
-                    # 显式关掉存活保护时沿用旧语义（同名旧实例的残留按钮）。
-                    dup_stale += 1
-                victims.append((i, exe, dwdata))
+                candidates.append((i, exe, base, alive_icon))
+                if alive_icon:
+                    report.silent_live += 1
+
+            planned, _kept, _dup = _plan_victims(candidates, live, protect_running)
+            dup_stale += _dup
+            report.silent_live += _kept
+            for i, exe in planned:
+                victims.append((i, exe))
                 report.silent_zombies.append((area, exe))
         finally:
             if remote_btn:
@@ -988,7 +1022,7 @@ def _silent_layer(report: CleanReport, targets: set, names: set,
                     % (area, total, now_total))
                 continue
         removed = 0
-        for idx, exe, _dw in sorted(victims, reverse=True):
+        for idx, exe in sorted(victims, reverse=True):
             if dry_run:
                 continue
             if u32.SendMessageW(tb, _TB_DELETEBUTTON, idx, 0):
@@ -1014,8 +1048,8 @@ def _silent_layer(report: CleanReport, targets: set, names: set,
 
     if dup_stale:
         report.notes.append(
-            "同名进程仍在运行但按钮窗口已销毁 %d 个：按僵尸处理"
-            "（新实例注册的图标有独立句柄，不受影响）" % dup_stale)
+            "程序重启后留下的失效按钮 %d 个：该程序另有健康图标在用，"
+            "这些失效按钮按僵尸处理" % dup_stale)
 
     if report.silent_scanned <= 0:
         report.silent_error = "托盘工具栏按钮数为 0（托盘结构未就绪）"
@@ -1120,8 +1154,9 @@ def clean_tray_zombies(exe_paths: Optional[Sequence[str]] = None, *,
                        protect_running: bool = PROTECT_RUNNING_DEFAULT) -> CleanReport:
     """清理托盘僵尸图标。
 
-    清理范围：MANAGED_PROC_NAMES 三个受管程序（BetterGI / 胡桃工具箱 /
-    TeyvatGuide）已退出后残留的托盘按钮，外加调用方显式传入的 exe。
+    清理范围：MANAGED_PROC_NAMES 两个受管程序（BetterGI / TeyvatGuide）
+    已退出后残留的托盘按钮、以及这两个程序重启后留下的失效按钮，
+    外加调用方显式传入的 exe。
     其它程序、系统图标区、整机托盘布局一律不动。
 
     参数
@@ -1167,8 +1202,8 @@ def clean_tray_zombies(exe_paths: Optional[Sequence[str]] = None, *,
     rep.scanned = len(entries)
 
     # 存活名单整轮只取一次：注册表层以前完全不看进程状态，只要路径像目标就删，
-    # 于是 BetterGI / 胡桃正在运行时它们的托盘记录照样被清掉。现在先取一份
-    # 存活进程名，命中目标但进程还在跑的一律保留。
+    # 于是 BetterGI / TeyvatGuide 正在运行时它们的托盘记录照样被清掉。
+    # 现在先取一份存活进程名，命中目标但进程还在跑的一律保留。
     live = live_process_names() if protect_running else set()
     live_ok = bool(live)
     if protect_running and not live_ok:

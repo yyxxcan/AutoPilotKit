@@ -3553,7 +3553,8 @@ class OnedragonTaskWorker(BaseWorker):
                 kill_tray_proc("TeyvatGuide.exe", close_grace=3)
             # 收尾进程都已关闭完毕，托盘残留（僵尸图标）交给后台清理，
             # 异步执行不占任务耗时，也不阻塞 emit_done。
-            # 清理范围固定为 BetterGI / 胡桃工具箱 / TeyvatGuide 三个托盘程序，
+            # 清理范围固定为 BetterGI / TeyvatGuide 两个托盘程序（胡桃工具箱已不在
+            # 范围内，用户不再使用它，多一个名字就多一分误清风险），
             # 原神没有托盘图标、传进来只会扩大匹配面，故不再传 exe。
             try:
                 # 正常跑完的收尾不重启资源管理器：静默层已能把僵尸按钮删掉，
@@ -12594,7 +12595,7 @@ class SchedGroupWorker(BaseWorker):
             # 定时任务页 / 调度器任务页 / 定时调度器页，改动前这里只做了优雅关闭，
             # 一旦 BetterGI / 胡桃设置了「关闭窗口即最小化到托盘」，WM_CLOSE 不退出、
             # 随后被强杀就会留下僵尸图标且无人清理。
-            # 清理范围固定为 BetterGI / 胡桃工具箱 / TeyvatGuide 三个托盘程序；
+            # 清理范围固定为 BetterGI / TeyvatGuide 两个托盘程序（胡桃工具箱已不在范围内）；
             # 原神没有托盘图标，传进来只会扩大匹配面，故不传 exe。
             # 手动停止与正常收尾都不重启资源管理器（静默层已能摘掉僵尸按钮）。
             try:

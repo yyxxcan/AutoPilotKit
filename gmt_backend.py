@@ -13524,7 +13524,11 @@ class SchedGroupWorker(BaseWorker):
             _glp_bak = sys.modules.get("game_launch_page") or sys.modules.get("src.game_launch_page")
             if _glp_bak is None:
                 import game_launch_page as _glp_bak
-            if _glp_bak.backup_sdk():
+            # 先做持久保底：清场会让游戏正常退出、SDK 落盘改写注册表，
+            # 之后这份登录态就再也读不到了，必须在动它之前存住。
+            if _glp_bak.ensure_sdk_saved():
+                _log("info", "已保存当前游戏登录态（覆盖/退登前持久保底）")
+            elif _glp_bak.backup_sdk():
                 _log("info", "已备份当前游戏登录态")
         except Exception:
             pass
@@ -13643,6 +13647,11 @@ class SchedGroupWorker(BaseWorker):
             sdk_blob = b""
         if sdk_blob:
             try:
+                # 写回会覆盖当前那份密文，先确保它已经落盘
+                _glp.ensure_sdk_saved()
+            except Exception:
+                pass
+            try:
                 if _glp.write_sdk(sdk_blob):
                     use_registry = True
                     _log("ok", f"已按账号「{acct.get('name')}」写回登录态，"
@@ -13653,6 +13662,14 @@ class SchedGroupWorker(BaseWorker):
                 _log("warn", f"写回登录态异常（{_e}），回退到米游社票据路径")
         else:
             _log("info", f"账号「{acct.get('name')}」没有登录态档案，本次走米游社票据")
+            # 票据会让游戏先退出登录、把注册表那份密文作废。作废之前再保一次底，
+            # 保证上一个账号的登录态不会因为本次换号而彻底消失。
+            try:
+                _kept = _glp.ensure_sdk_saved()
+                if _kept:
+                    _log("info", f"上一个账号的登录态已留存：{os.path.basename(_kept)}")
+            except Exception:
+                pass
 
         if use_registry:
             # 注册表密文本身就代表「以该账号登录」。再叠 login_auth_ticket 会让游戏

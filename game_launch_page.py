@@ -168,6 +168,11 @@ _BAK_DIR = os.path.join(_data_dir(), "game_launch_backup")
 # MihoyoSDK 密文，永久保留，只由用户自己删除或改名。
 _SNAP_PREFIX = "mihoyo_sdk_"
 
+# 未认领登录态的文件名前缀。出现一份不在任何命名档案里的登录态时，先按这个
+# 名字存下来，保证它不会被覆盖动作抹掉；用户之后可以在下拉框里选它认领。
+# 不带 _SNAP_PREFIX，因此不会被 _prune_backups 自动清剪。
+_UNCLAIMED_PREFIX = "unclaimed_"
+
 # 米哈游 SDK 的「本设备上次是主动退出登录」标记，形如
 # MIHOYOSDK_LOGOUT_RECORD_<设备ID> 与 ..._h1424350320。存在且为 true 时，
 # 游戏启动直接落到账号列表，本地免密登录记录等于作废。
@@ -943,6 +948,21 @@ def _prune_backups(keep=10):
         pass
 
 
+def _unique_bak_path(prefix: str) -> str:
+    """按「前缀+时间戳」取一个不与现有档案重名的路径。
+
+    同一秒内可能连续存好几份不同的登录态，按时间戳直接命名会互相覆盖，
+    后一份把前一份写没。重名就往后加序号，任何已有档案都不允许被盖掉。
+    """
+    base = "{}{}".format(prefix, time.strftime("%Y%m%d_%H%M%S"))
+    path = os.path.join(_BAK_DIR, base + ".bin")
+    n = 1
+    while os.path.exists(path):
+        path = os.path.join(_BAK_DIR, "{}_{}.bin".format(base, n))
+        n += 1
+    return path
+
+
 def backup_sdk() -> str:
     """备份当前登录态到 data/game_launch_backup/，返回备份文件路径（失败返回空）。"""
     blob = read_sdk()
@@ -950,8 +970,7 @@ def backup_sdk() -> str:
         return ""
     try:
         os.makedirs(_BAK_DIR, exist_ok=True)
-        name = "mihoyo_sdk_{}.bin".format(time.strftime("%Y%m%d_%H%M%S"))
-        path = os.path.join(_BAK_DIR, name)
+        path = _unique_bak_path("mihoyo_sdk_")
         with open(path, "wb") as f:
             f.write(blob)
         _prune_backups()
@@ -960,8 +979,70 @@ def backup_sdk() -> str:
         return ""
 
 
+def _find_archived(blob) -> str:
+    """在已有档案里找内容与 blob 完全一致的那一份，返回路径；找不到返回空。
+
+    只比字节，不解密。注册表那份密文覆盖掉就没了，唯一能救的就是文件，
+    所以判断「这份登录态到底存过没有」必须精确到字节。
+    """
+    if not blob:
+        return ""
+    try:
+        names = os.listdir(_BAK_DIR)
+    except Exception:
+        return ""
+    # 命名档案优先：同样字节的内容，能按账号名认出来总比一串时间戳好认，
+    # 所以先扫命名档案，扫不到再退回未认领档案。临时快照一律不参与。
+    ordered = [n for n in names if n.lower().endswith(".bin") and not n.startswith(_SNAP_PREFIX)]
+    ordered.sort(key=lambda n: (n.startswith(_UNCLAIMED_PREFIX), n))
+    for n in ordered:
+        fp = os.path.join(_BAK_DIR, n)
+        try:
+            if os.path.getsize(fp) != len(blob):
+                continue
+            with open(fp, "rb") as f:
+                if f.read() == bytes(blob):
+                    return fp
+        except Exception:
+            continue
+    return ""
+
+
+def ensure_sdk_saved() -> str:
+    """确保注册表里当前这份登录态已经有持久档案，返回档案路径（失败返回空）。
+
+    注册表只存得下一份密文：换号会覆盖它，走票据会让游戏自己把它作废。
+    所以凡是要覆盖、要退登的动作之前，都必须先确认这份登录态在磁盘上有一份
+    完整拷贝，否则它就此消失、再也找不回来。
+
+    已有档案（命名档案或未认领档案）与它字节一致时直接复用，不重复落盘；
+    没有才新建一份 unclaimed_<时间戳>.bin。这个前缀不进自动剪枝，永久保留。
+    """
+    blob = read_sdk()
+    if not blob:
+        return ""
+    ex = _find_archived(blob)
+    if ex:
+        return ex
+    if not _sdk_shape_ok(blob):
+        return ""
+    try:
+        os.makedirs(_BAK_DIR, exist_ok=True)
+        path = _unique_bak_path(_UNCLAIMED_PREFIX)
+        with open(path, "wb") as f:
+            f.write(blob)
+        return path
+    except Exception:
+        return ""
+
+
 def restore_sdk(path: str) -> bool:
     try:
+        # 还原同样会覆盖注册表里现有的那份密文，先把它保住再写
+        try:
+            ensure_sdk_saved()
+        except Exception:
+            pass
         with open(path, "rb") as f:
             blob = f.read()
         return write_sdk(blob)
@@ -2969,11 +3050,17 @@ class GameLaunchPage(QWidget):
         self.cb_acct.clear()
         self.cb_acct.addItem("不切换（保持当前登录状态）", "")
         for b in backups:
-            # 命名账号直接显示名字；临时快照加前缀，避免一堆时间戳混在账号里看不清
-            if b.get("kind") == "account":
-                text = b["name"]
+            # 三类文件在同一个下拉框里，必须一眼分得清：
+            #   命名档案 → 直接显示账号名
+            #   未认领   → 加「未认领」前缀，是保底存下来的陌生登录态
+            #   临时快照 → 加「快照」前缀，会被自动清剪，仅供临时回退
+            nm = b["name"]
+            if nm.startswith(_UNCLAIMED_PREFIX):
+                text = "未认领 " + nm[len(_UNCLAIMED_PREFIX):]
+            elif nm.startswith(_SNAP_PREFIX):
+                text = "快照 " + nm[len(_SNAP_PREFIX):]
             else:
-                text = "快照 " + b["name"][len(_SNAP_PREFIX):] if b["name"].startswith(_SNAP_PREFIX) else b["name"]
+                text = nm
             self.cb_acct.addItem(text, "file:" + b["path"])
         idx = self.cb_acct.findData(cur) if cur else 0
         self.cb_acct.setCurrentIndex(idx if idx >= 0 else 0)
@@ -3262,7 +3349,12 @@ class GameLaunchPage(QWidget):
         # 0.5) 启动前无条件留一份登录态备份。
         #      米游社票据登录会让游戏先对现有账号做一次「退出登录」再走票据，
         #      票据一旦失效就停在账号列表界面，本地免密登录记录随之丢失。
-        #      这里不判断走不走票据，一律先备份，用户随时可还原。
+        #      这里不判断走不走票据，一律先做持久保底：当前这份登录态在磁盘上
+        #      必须有一份完整拷贝，否则被覆盖或作废后就再也找不回来。
+        try:
+            ensure_sdk_saved()
+        except Exception:
+            pass
         backup_sdk()
 
         # 1) 切号（可选）：与胡桃完全同一条路——把该账号的注册表密文原样写回去，
@@ -3286,6 +3378,11 @@ class GameLaunchPage(QWidget):
             if not _sdk_shape_ok(blob):
                 self._note("登录状态长度与当前注册表值不匹配，已中止切换", True)
                 return
+            # 写注册表会覆盖当前那份密文，先确保它已经落盘
+            try:
+                ensure_sdk_saved()
+            except Exception:
+                pass
             backup_sdk()
             if not write_sdk(blob):
                 self._note("登录状态写入失败，已中止启动", True)
